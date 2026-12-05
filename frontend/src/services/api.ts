@@ -94,4 +94,21 @@ export const api = {
       headers: authHeaders(),
       body: JSON.stringify(payload),
     }),
+
+  getAdaptionStatus: () => fetchJson<Record<string, unknown>>("/api/adaption/status"),
+  prepareAdaptionDatasets: (maxRows = 100) =>
+    fetchJson<Record<string, unknown>>(`/api/adaption/prepare?max_rows=${maxRows}`, {
+      method: "POST",
+      headers: authHeaders(),
+    }),
+  runAdaptionJob: (maxRows = 100) =>
+    fetchJson<Record<string, unknown>>(`/api/adaption/run?approved=true&max_rows=${maxRows}`, {
+      method: "POST",
+      headers: authHeaders(),
+    }),
+  exportAdaptionFeedback: () =>
+    fetchJson<Record<string, unknown>>("/api/adaption/feedback/export", {
+      method: "POST",
+      headers: authHeaders(),
+    }),
 };

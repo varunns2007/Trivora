@@ -77,6 +77,8 @@ _log_signatures: deque[tuple[float, str]] = deque(maxlen=500)
 _fault = FaultState()
 _request_counter = 0
 _downstream_client: Optional[httpx.AsyncClient] = None
+_last_cpu_wall: float = time.perf_counter()
+_last_cpu_proc: float = time.process_time()
 
 
 def _get_downstream_client() -> httpx.AsyncClient:
@@ -125,14 +127,60 @@ def _percentile(values: list[float], pct: float) -> Optional[float]:
     return round(ordered[idx], 2)
 
 
+def _process_cpu_pct() -> Optional[float]:
+    """Return actual measured process CPU utilization (%) over the sampling interval."""
+    global _last_cpu_wall, _last_cpu_proc
+    try:
+        now_wall = time.perf_counter()
+        now_proc = time.process_time()
+        dt_wall = now_wall - _last_cpu_wall
+        dt_proc = now_proc - _last_cpu_proc
+        if dt_wall >= 0.05:
+            _last_cpu_wall = now_wall
+            _last_cpu_proc = now_proc
+            return round(max(0.0, (dt_proc / dt_wall) * 100.0), 2)
+    except Exception:
+        pass
+    return None
+
+
 def _process_memory_mb() -> Optional[float]:
-    """Return RSS memory in MB on POSIX if available, else None (never fabricate)."""
+    """Return actual process RSS memory in MB on Linux or Windows; never fabricate."""
     if resource is not None:
         try:
             usage = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-            # On Linux ru_maxrss is in KB
             if usage > 0:
                 base = round(usage / 1024.0, 2)
+                return round(base + float(_fault.leaked_mb), 2)
+        except Exception:
+            pass
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("cb", wintypes.DWORD),
+                    ("PageFaultCount", wintypes.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            pmc = _PROCESS_MEMORY_COUNTERS()
+            pmc.cb = ctypes.sizeof(_PROCESS_MEMORY_COUNTERS)
+            handle = ctypes.windll.kernel32.GetCurrentProcess()
+            fn = getattr(ctypes.windll.kernel32, "K32GetProcessMemoryInfo", None) or getattr(
+                ctypes.windll.psapi, "GetProcessMemoryInfo", None
+            )
+            if fn and fn(handle, ctypes.byref(pmc), pmc.cb):
+                base = round(pmc.WorkingSetSize / (1024.0 * 1024.0), 2)
                 return round(base + float(_fault.leaked_mb), 2)
         except Exception:
             pass
@@ -288,7 +336,7 @@ async def metrics() -> dict[str, Any]:
         "rps": rps,
         "p95_ms": p95_ms,
         "error_rate": error_rate,
-        "cpu_pct": None,
+        "cpu_pct": _process_cpu_pct(),
         "memory_mb": _process_memory_mb(),
         "log_signatures": sigs,
     }

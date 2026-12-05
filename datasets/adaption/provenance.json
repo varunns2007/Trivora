@@ -1,0 +1,21 @@
+{
+  "generated_at": "2026-12-05T18:49:31Z",
+  "source_parquet": "datasets\\processed\\evaluation_telemetry.parquet",
+  "split_policy": "training_runs_only_zero_test_leakage",
+  "excluded_test_runs_count": 32,
+  "excluded_val_runs_count": 31,
+  "files": {
+    "incident_reasoning.csv": {
+      "rows": 96,
+      "origin": "observed_rcaeval_train"
+    },
+    "context_validation.csv": {
+      "rows": 7,
+      "origin": "curated_context_validation"
+    },
+    "recovery_preferences.csv": {
+      "rows": 4,
+      "origin": "curated_runbook_preference"
+    }
+  }
+}

@@ -65,6 +65,9 @@ class TelemetryNormalizer:
         self._healthy_mem: dict[str, deque[float]] = {
             svc: deque(maxlen=baseline_size) for svc in ALLOWED_SERVICES
         }
+        self._healthy_cpu: dict[str, deque[float]] = {
+            svc: deque(maxlen=baseline_size) for svc in ALLOWED_SERVICES
+        }
 
     def normalize(self, raw: dict[str, Any], active_incident: bool = False) -> Telemetry:
         """Convert raw service dict into validated Telemetry without fabricating unknowns."""
@@ -141,6 +144,8 @@ class TelemetryNormalizer:
                     self._healthy_p95[svc].append(sample.p95_ms)
                 if sample.memory_mb is not None:
                     self._healthy_mem[svc].append(sample.memory_mb)
+                if sample.cpu_pct is not None:
+                    self._healthy_cpu[svc].append(sample.cpu_pct)
 
         return sample
 
@@ -157,6 +162,7 @@ class TelemetryNormalizer:
             rps_vals = list(self._healthy_rps.get(service, ()))
             p95_vals = list(self._healthy_p95.get(service, ()))
             mem_vals = list(self._healthy_mem.get(service, ()))
+            cpu_vals = list(self._healthy_cpu.get(service, ()))
 
         p95_med = float(median(p95_vals)) if p95_vals else None
         p95_mad = (
@@ -164,13 +170,43 @@ class TelemetryNormalizer:
             if p95_vals and p95_med is not None
             else None
         )
+        mem_med = float(median(mem_vals)) if mem_vals else None
+        mem_mad = (
+            float(median([abs(x - mem_med) for x in mem_vals]))
+            if mem_vals and mem_med is not None
+            else None
+        )
+        cpu_med = float(median(cpu_vals)) if cpu_vals else None
+        cpu_mad = (
+            float(median([abs(x - cpu_med) for x in cpu_vals]))
+            if cpu_vals and cpu_med is not None
+            else None
+        )
         return {
             "rps_median": float(median(rps_vals)) if rps_vals else None,
             "p95_median": p95_med,
             "p95_mad": p95_mad,
-            "memory_median": float(median(mem_vals)) if mem_vals else None,
+            "memory_median": mem_med,
+            "memory_mad": mem_mad,
+            "cpu_median": cpu_med,
+            "cpu_mad": cpu_mad,
             "p95_sample_count": float(len(p95_vals)),
         }
+
+    def healthy_baseline_obj(self, service: str) -> Any:
+        from training.feature_extraction import HealthyBaseline
+
+        b = self.baselines(service)
+        return HealthyBaseline(
+            cpu_median=b.get("cpu_median"),
+            cpu_mad=b.get("cpu_mad"),
+            mem_median_mb=b.get("memory_median"),
+            mem_mad_mb=b.get("memory_mad"),
+            latency_median_ms=b.get("p95_median"),
+            latency_mad_ms=b.get("p95_mad"),
+            rps_median=b.get("rps_median"),
+            sample_count=int(b.get("p95_sample_count") or 0),
+        )
 
     def classify_traffic_band(self, sample: Telemetry) -> TrafficBand:
         if sample.rps is None or sample.health == "down":

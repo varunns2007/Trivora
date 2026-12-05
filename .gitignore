@@ -14,10 +14,18 @@ env/
 *.key
 
 # SQLite & Persistent Data
-data/
+data/*
+!data/models/
+data/models/*
+!data/models/*.json
 *.db
 *.db-shm
 *.db-wal
+
+# Datasets (raw archives, extracted runs, and processed parquet excluded from Git)
+datasets/raw/
+datasets/extracted/
+datasets/processed/
 
 # Node / Frontend
 frontend/node_modules/

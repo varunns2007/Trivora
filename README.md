@@ -37,8 +37,10 @@ backend/
   intelligence/
     interfaces.py           # BaseSpecialist & IntelligenceProvider abstractions
     registry.py             # Central ModelRegistry with per-model instrumentation
-    specialists/            # Models A-F (statistical, isolation_forest, trend, dependency, similarity, release)
-    providers/              # Gemini (Model G), LocalSpecialist, Fallback, Adaption interface (disabled)
+    specialists/            # Isolation Forest, Random Forest RCA, statistical, dependency, similarity, release
+    providers/              # Gemini (Model G), LocalSpecialist, Fallback, AdaptionProvider
+    adaption/               # Adaption SDK client, dataset builder, runner, validator, store, feedback exporter
+training/                   # RCAEval extraction, preprocessing, 25-feature extraction, splitting & evaluation
 infra/
   adapter.py                # Restricted Docker/HTTP infrastructure adapter (idempotent by attempt_id)
   load_generator.py         # Continuous 2 req/s Gateway /work traffic generator
@@ -80,10 +82,13 @@ npm install
 npm run build
 cd ..
 
-# 3. Run unit, integration, and ASGI end-to-end tests
+# 3. Train & evaluate Isolation Forest + Random Forest on RCAEval datasets
+python scripts/train_models.py --re1 datasets/raw/RE1-OB.zip --re2 datasets/raw/RE2-OB.zip
+
+# 4. Run unit, integration, and ASGI end-to-end tests
 python -m pytest -q
 
-# 4. Run controlled benchmark comparison (LLM-first vs Memory-adaptive)
+# 5. Run controlled benchmark comparison (LLM-first vs Memory-adaptive)
 python -m benchmarks.runner
 ```
 
@@ -121,4 +126,11 @@ python -m benchmarks.runner
 ## Additional Documentation
 
 - [Architecture, Memory & Routing Design](docs/architecture.md)
+- [Model Training & Evaluation Guide](docs/model_training.md)
+- [Shared Feature Schema](docs/model_feature_schema.md)
+- [Adaption AI Labs Integration](docs/adaption_integration.md)
+- [Evaluation Methodology (Benchmarks A, B & C)](docs/evaluation_methodology.md)
 - [AWS EC2 Deployment, Demo Script & Limitations](docs/deployment_and_demo.md)
+- [Known Limitations & Scope Boundaries](docs/known_limitations.md)
+- [Initial Engineering Audit](reports/initial_engineering_audit.md)
+- [Final Engineering Audit](reports/final_engineering_audit.md)

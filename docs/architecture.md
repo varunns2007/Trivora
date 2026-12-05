@@ -66,21 +66,22 @@ Only `backend/workflow.py` (`RecoveryWorkflow`) transitions `IncidentState`. Eve
 
 ## 4. Intelligence Models & Routing
 
+SentinelLoop uses **exactly two** trained ML models alongside deterministic algorithms and external providers:
+
 | ID | Model | Kind | Role |
 |---|---|---|---|
+| Model B | `isolation_forest` | **Trained ML** (`scikit-learn`) | Multivariate anomaly detector trained on healthy RCAEval 30s windows |
+| Model H | `random_forest_rca` | **Trained ML** (`scikit-learn`) | 6-class operational failure classifier with calibrated abstention (`0.85`) |
 | Model A | `statistical_mad` | Deterministic | 30-sample median/MAD latency & error rules + 2-probe outage rule |
-| Model B | `isolation_forest` | Trained ML (`scikit-learn`) | Multivariate anomaly detector trained strictly on healthy samples |
-| Model C | `linear_trend_predictor` | Trained ML (`scikit-learn`) | Linear regression forecasting memory threshold crossings (advisory) |
 | Model D | `dependency_graph_rca` | Deterministic (`networkx`) | Traverses `Gateway -> Orders -> Inventory` to isolate root cause |
 | Model E | `l2_cosine_similarity` | Similarity (`numpy`) | Masked vector comparison over compatible L3 knowledge |
 | Model F | `release_correlation` | Deterministic | Correlates `orders:v2` + `checkout_handler_error` -> rollback to `v1` |
-| Model G | `gemini_flash` | External LLM (`google-genai`) | Structured Pydantic JSON RCA for unfamiliar/ambiguous failures (6s deadline) |
+| Model G | `gemini_flash` | External LLM (`google-genai`) | Structured Pydantic JSON RCA using Adaption advisory knowledge |
 
-## 5. Future Adaption AI Integration Guide
+## 5. Adaption AI Labs Integration
 
-`backend/intelligence/providers/adaption_interface.py` defines `AdaptionProvider` implementing `IntelligenceProvider` (`is_available`, `capabilities`, `diagnose`, `recommend`) behind `ADAPTION_ENABLED=false`.
-
-When verified Adaption AI SDK endpoints and credentials are available:
-1. Implement `diagnose` and `recommend` inside `AdaptionProvider` using `ADAPTION_ENABLED=true`.
-2. Register `AdaptionProvider` in `ModelRouter` without altering `backend/schemas.py`, `backend/memory.py`, `backend/policy.py`, `backend/workflow.py`, or `backend/verifier.py`.
-3. All candidate plans produced by Adaption AI continue to pass `EvidenceValidator`, `SafetyPolicy`, and `IndependentVerifier`.
+`backend/intelligence/adaption/` and `backend/intelligence/providers/adaption_interface.py` integrate Adaption Adaptive Data (`adaption==0.20.0`) behind `ADAPTION_ENABLED=false` and `ADAPTION_API_KEY`:
+1. Generates training-only diagnostic datasets (`datasets/adaption/`), never touching held-out test runs.
+2. Enforces explicit operator approval (`approved=true`) before launching paid adaptation jobs.
+3. Validates all imported records via `KnowledgeValidator` and stores them strictly as advisory context for Gemini RCA (never entering L1/L2 operational memory).
+4. Exports sanitized L3 incident feedback batches (`datasets/adaption/feedback_exports/`) with secrets redacted.

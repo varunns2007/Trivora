@@ -1,61 +1,83 @@
-"""Future Adaption AI provider extension interface (disabled by default via ADAPTION_ENABLED=false).
-
-Prepared as an integration hook without fabricating SDK behavior or credentials.
-"""
+"""Adaption AI Labs provider integrating AdaptionClientWrapper and AdaptionKnowledgeStore."""
 
 from __future__ import annotations
 
-import os
 from typing import Any, Optional
 
+from backend.intelligence.adaption.client import AdaptionClientWrapper
+from backend.intelligence.adaption.knowledge_store import AdaptionKnowledgeStore
 from backend.intelligence.interfaces import IntelligenceProvider, ModelInstrumentation
 from backend.schemas import Incident, Plan
 
 
 class AdaptionProvider(IntelligenceProvider):
-    """Extension stub for future Adaption AI integration.
+    """Adaptive Data knowledge preparation, evaluation & retrieval provider."""
 
-    Remains inactive unless ADAPTION_ENABLED=true and verified credentials/endpoints are supplied.
-    """
-
-    def __init__(self, enabled: Optional[bool] = None) -> None:
-        env_flag = os.getenv("ADAPTION_ENABLED", "false").strip().lower() == "true"
-        self.enabled = enabled if enabled is not None else env_flag
+    def __init__(
+        self,
+        client: Optional[AdaptionClientWrapper] = None,
+        store: Optional[AdaptionKnowledgeStore] = None,
+    ) -> None:
+        self.client = client or AdaptionClientWrapper()
+        self.store = store or AdaptionKnowledgeStore()
         self.info = ModelInstrumentation(
-            model_id="adaption_ai_future",
-            display_name="Adaption AI Provider (Extension Interface)",
-            category="Adaptive selection & contextual diagnosis (future)",
+            model_id="adaption_ai_labs",
+            display_name="Adaption AI Labs (Adaptive Data)",
+            category="Adaptive diagnostic knowledge preparation & retrieval",
             kind="future_adapter",
-            provider="adaption_ai",
-            version="interface-v1",
-            input_schema="Incident + context",
-            output_schema="Optional[Plan]",
-            timeout_seconds=6.0,
-            evidence_requirements=["ADAPTION_ENABLED=true", "verified_credentials"],
-            available=False,
-            ready=False,
-            readiness_detail="Disabled (ADAPTION_ENABLED=false; future extension interface)",
+            provider="adaption_ai_labs",
+            version="0.20.0",
+            input_schema="RCAEval training records & L3 sanitized feedback",
+            output_schema="Advisory diagnostic knowledge entries (JSONL)",
+            timeout_seconds=10.0,
+            evidence_requirements=["ADAPTION_ENABLED=true", "ADAPTION_API_KEY"],
+            available=self.is_available(),
+            ready=self.store.status_summary()["approved_entries"] > 0,
+            readiness_detail=self._readiness_text(),
         )
 
+    def _readiness_text(self) -> str:
+        summary = self.store.status_summary()
+        entries = summary["approved_entries"]
+        if not self.client.enabled:
+            return f"Disabled (ADAPTION_ENABLED=false); {entries} local reviewed records"
+        if not self.client.api_key:
+            return f"Awaiting ADAPTION_API_KEY; {entries} local reviewed records"
+        return f"Connected ({entries} approved knowledge entries)"
+
     def is_available(self) -> bool:
-        # Never claim availability without explicit enablement and verified configuration
-        return False
+        return self.client.is_configured()
 
     def capabilities(self) -> dict[str, Any]:
         return {
-            "provider": "adaption_ai",
-            "enabled": self.enabled,
-            "intended_roles": [
-                "adaptive_model_selection",
-                "contextual_diagnosis",
-                "recovery_candidate_ranking",
-                "operational_feedback_analysis",
+            "provider": "adaption_ai_labs",
+            "sdk_version": "0.20.0",
+            "enabled": self.client.enabled,
+            "configured": self.is_available(),
+            "roles": [
+                "dataset_deduplication",
+                "prompt_rephrasing",
+                "controlled_augmentation",
+                "preference_preparation",
+                "knowledge_evaluation",
+                "l3_feedback_export",
             ],
-            "implemented_live": False,
+            "advisory_only": True,
         }
 
     async def diagnose(self, incident: Incident, context: dict[str, Any]) -> Optional[Plan]:
+        # Adaption enhances advisory diagnostic knowledge for Gemini;
+        # it does not introduce a third trained inference model or bypass policy.
         return None
 
     async def recommend(self, incident: Incident, candidates: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
-        return None
+        return candidates[0] if candidates else None
+
+    def snapshot(self) -> dict[str, Any]:
+        self.info.available = self.is_available()
+        self.info.readiness_detail = self._readiness_text()
+        return {
+            "connection": self.client.check_connection(),
+            "store": self.store.status_summary(),
+            "max_rows": self.client.max_rows,
+        }

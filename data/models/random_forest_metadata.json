@@ -1,0 +1,269 @@
+{
+  "model_id": "random_forest_rca",
+  "model_version": "1.6.1",
+  "preprocessing_version": "2.0.0",
+  "trained_at": "2026-12-05T18:45:10Z",
+  "training_duration_sec": 3.006,
+  "training_datasets": [
+    "RE1-OB",
+    "RE2-OB"
+  ],
+  "dataset_hashes": {
+    "RE1-OB.zip": "4a709297e0a829f0f2ee8a7792a6d74da32d663c600565b7fffc860963b840c4",
+    "RE2-OB.zip": "0605a36cdcad8a6ae0107f2357c9c91ecee2c4ab5d72579bffea0372d9747513"
+  },
+  "training_windows": 2092,
+  "validation_windows": 441,
+  "test_windows": 452,
+  "splits": {
+    "train_runs": 147,
+    "val_runs": 31,
+    "test_runs": 32,
+    "total_runs": 210,
+    "leakage_verified_disjoint": true
+  },
+  "classes": [
+    "cpu_overload",
+    "disk_stress",
+    "memory_pressure",
+    "network_delay",
+    "packet_loss",
+    "socket_failure"
+  ],
+  "supported_classes": [
+    "cpu_overload",
+    "disk_stress",
+    "memory_pressure",
+    "network_delay",
+    "packet_loss",
+    "socket_failure"
+  ],
+  "hyperparameters": {
+    "n_estimators": 200,
+    "max_depth": 16,
+    "min_samples_leaf": 2
+  },
+  "abstention_threshold": 0.85,
+  "threshold_sweep": [
+    {
+      "threshold": 0.85,
+      "val_coverage": 0.5986,
+      "val_accepted_accuracy": 0.9962
+    },
+    {
+      "threshold": 0.75,
+      "val_coverage": 0.8186,
+      "val_accepted_accuracy": 0.9917
+    },
+    {
+      "threshold": 0.65,
+      "val_coverage": 0.9274,
+      "val_accepted_accuracy": 0.9927
+    },
+    {
+      "threshold": 0.55,
+      "val_coverage": 0.9841,
+      "val_accepted_accuracy": 0.9885
+    }
+  ],
+  "feature_names": [
+    "cpu_mean",
+    "cpu_max",
+    "cpu_std",
+    "cpu_delta",
+    "cpu_ratio",
+    "cpu_zscore",
+    "mem_mean_mb",
+    "mem_max_mb",
+    "mem_std_mb",
+    "mem_slope_mb_per_s",
+    "mem_ratio",
+    "mem_zscore",
+    "latency_mean_ms",
+    "latency_max_ms",
+    "latency_std_ms",
+    "latency_delta_ms",
+    "latency_ratio",
+    "latency_zscore",
+    "rps_mean",
+    "rps_ratio",
+    "rps_delta",
+    "error_rate_mean",
+    "has_error_rate",
+    "cpu_to_mem_ratio",
+    "lat_to_rps_ratio"
+  ],
+  "feature_importances": [
+    {
+      "feature": "mem_zscore",
+      "importance": 0.1625
+    },
+    {
+      "feature": "cpu_max",
+      "importance": 0.0908
+    },
+    {
+      "feature": "mem_max_mb",
+      "importance": 0.0896
+    },
+    {
+      "feature": "cpu_zscore",
+      "importance": 0.0719
+    },
+    {
+      "feature": "mem_ratio",
+      "importance": 0.0675
+    },
+    {
+      "feature": "mem_mean_mb",
+      "importance": 0.061
+    },
+    {
+      "feature": "latency_ratio",
+      "importance": 0.057
+    },
+    {
+      "feature": "latency_zscore",
+      "importance": 0.057
+    },
+    {
+      "feature": "cpu_mean",
+      "importance": 0.0568
+    },
+    {
+      "feature": "cpu_ratio",
+      "importance": 0.0436
+    },
+    {
+      "feature": "cpu_to_mem_ratio",
+      "importance": 0.0427
+    },
+    {
+      "feature": "latency_max_ms",
+      "importance": 0.0394
+    },
+    {
+      "feature": "lat_to_rps_ratio",
+      "importance": 0.035
+    },
+    {
+      "feature": "mem_std_mb",
+      "importance": 0.0317
+    },
+    {
+      "feature": "latency_mean_ms",
+      "importance": 0.0257
+    }
+  ],
+  "test_metrics": {
+    "accuracy": 0.9779,
+    "balanced_accuracy": 0.979,
+    "macro_precision": 0.9766,
+    "macro_recall": 0.979,
+    "macro_f1": 0.9769,
+    "weighted_f1": 0.9777,
+    "classification_coverage": 0.8319,
+    "accepted_accuracy": 0.992,
+    "abstention_rate": 0.1681,
+    "confusion_matrix": {
+      "labels": [
+        "cpu_overload",
+        "disk_stress",
+        "memory_pressure",
+        "network_delay",
+        "packet_loss",
+        "socket_failure"
+      ],
+      "matrix": [
+        [
+          96,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          0,
+          76,
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          0,
+          2,
+          94,
+          0,
+          0,
+          0
+        ],
+        [
+          0,
+          0,
+          0,
+          76,
+          0,
+          0
+        ],
+        [
+          0,
+          0,
+          0,
+          7,
+          68,
+          1
+        ],
+        [
+          0,
+          0,
+          0,
+          0,
+          0,
+          32
+        ]
+      ]
+    },
+    "per_class": {
+      "cpu_overload": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "support": 96
+      },
+      "disk_stress": {
+        "precision": 0.9744,
+        "recall": 1.0,
+        "f1": 0.987,
+        "support": 76
+      },
+      "memory_pressure": {
+        "precision": 1.0,
+        "recall": 0.9792,
+        "f1": 0.9895,
+        "support": 96
+      },
+      "network_delay": {
+        "precision": 0.9157,
+        "recall": 1.0,
+        "f1": 0.956,
+        "support": 76
+      },
+      "packet_loss": {
+        "precision": 1.0,
+        "recall": 0.8947,
+        "f1": 0.9444,
+        "support": 76
+      },
+      "socket_failure": {
+        "precision": 0.9697,
+        "recall": 1.0,
+        "f1": 0.9846,
+        "support": 32
+      }
+    },
+    "avg_inference_ms": 33.7494,
+    "p95_inference_ms": 47.5815
+  }
+}

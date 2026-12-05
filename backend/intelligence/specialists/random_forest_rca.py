@@ -1,284 +1,321 @@
-"""Random Forest Root-Cause Classifier specialist (scikit-learn)."""
+"""Model H — Random Forest Operational Failure Classifier (scikit-learn).
+
+Classifies supported operational failure categories from shared 30-second
+rolling-window features with calibrated abstention and evidence consistency checks.
+
+Random Forest NEVER independently authorizes or executes recovery actions.
+"""
 
 from __future__ import annotations
 
+import json
+import math
 import os
 import pickle
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
+import joblib
 import numpy as np
 from sklearn.ensemble import RandomForestClassifier
+from sklearn.pipeline import Pipeline
 
 from backend.intelligence.interfaces import BaseSpecialist, ModelInstrumentation
-from backend.schemas import (
-    ALLOWED_SERVICES,
-    ActionSpec,
-    ActionType,
-    Incident,
-    Plan,
-    PlanSource,
-    ServiceId,
-    Telemetry,
+from backend.schemas import Incident, Telemetry
+from training.feature_extraction import (
+    FEATURE_NAMES,
+    HealthyBaseline,
+    PREPROCESSING_VERSION,
+    compute_healthy_baseline,
+    extract_telemetry_window_features,
+    features_dict_to_vector,
 )
 
-DEFAULT_RF_MODEL_PATH = os.getenv("RANDOM_FOREST_MODEL_PATH", "./data/models/random_forest_rca.pkl")
+DEFAULT_RF_MODEL_PATH = os.getenv(
+    "RANDOM_FOREST_MODEL_PATH", "./data/models/random_forest_rca.pkl"
+)
+DEFAULT_RF_META_PATH = os.getenv(
+    "RANDOM_FOREST_META_PATH", "./data/models/random_forest_metadata.json"
+)
 
-SERVICE_INDEX: dict[str, float] = {"gateway": 0.0, "orders": 1.0, "inventory": 2.0}
+# Reviewed runbook mapping from failure category to candidate recovery suggestion.
+# Every suggestion still enters SafetyPolicy + EvidenceValidator + IndependentVerifier.
+FAILURE_CATEGORY_RUNBOOK: dict[str, dict[str, Any]] = {
+    "cpu_overload": {
+        "action_type": "restart",
+        "rationale": "CPU saturation detected; restart clears runaway worker threads",
+    },
+    "memory_pressure": {
+        "action_type": "restart",
+        "rationale": "Memory pressure detected; restart reclaims leaked heap/buffers",
+    },
+    "disk_stress": {
+        "action_type": "restart",
+        "rationale": "Disk I/O stress detected; restart resets blocked I/O descriptors",
+    },
+    "network_delay": {
+        "action_type": "restart",
+        "rationale": "Network latency degradation detected; restart refreshes connections",
+    },
+    "packet_loss": {
+        "action_type": "restart",
+        "rationale": "Packet loss degradation detected; restart resets socket pools",
+    },
+    "socket_failure": {
+        "action_type": "restart",
+        "rationale": "Socket exhaustion detected; restart clears stale file descriptors",
+    },
+}
 
 
 class RandomForestRCASpecialist(BaseSpecialist):
-    """Supervised Random Forest classifier mapping operational telemetry features to root cause & action."""
-
-    FEATURE_NAMES: tuple[str, ...] = (
-        "service_idx",
-        "version_is_v2",
-        "health_is_up",
-        "rps",
-        "p95_ms",
-        "error_rate",
-        "cpu_pct",
-        "memory_mb",
-        "dep_down_count",
-    )
+    """Classifies supported operational failure categories with explicit abstention."""
 
     def __init__(
         self,
-        model_path: Optional[str] = DEFAULT_RF_MODEL_PATH,
-        min_confidence: float = 0.65,
+        model_path: Optional[str] = None,
+        metadata_path: Optional[str] = None,
+        abstention_threshold: float = 0.85,
     ) -> None:
         self.model_path = Path(model_path) if model_path else None
-        self.min_confidence = min_confidence
-        self._model: Optional[RandomForestClassifier] = None
-        self._label_action_map: dict[str, dict[str, Any]] = {}
+        self.metadata_path = Path(metadata_path) if metadata_path else (
+            self.model_path.with_name("random_forest_metadata.json")
+            if self.model_path
+            else None
+        )
+        self.abstention_threshold = abstention_threshold
+
+        self._pipeline: Optional[Pipeline] = None
         self._classes: list[str] = []
+        self._supported_classes: set[str] = set()
+        self._feature_names: list[str] = list(FEATURE_NAMES)
+        self._preprocessing_version: str = PREPROCESSING_VERSION
 
         self.info = ModelInstrumentation(
             model_id="random_forest_rca",
-            display_name="Model H: Random Forest Root-Cause Classifier",
-            category="Supervised root-cause classification & remediation mapping",
+            display_name="Model H: Random Forest Failure Classifier",
+            category="Operational failure category classification (with abstention)",
             kind="trained_ml",
             provider="scikit_learn",
             version="1.6.1",
-            input_schema="Feature vector [service, version, health, rps, p95_ms, error_rate, cpu_pct, memory_mb, dep_down_count]",
-            output_schema="dict[ready, root_cause, confidence, plan]",
+            input_schema="25-feature 30s rolling window vector (data/models/feature_schema.json)",
+            output_schema="dict[ready, accepted, abstained, predicted_class, confidence, reason]",
             timeout_seconds=1.0,
-            evidence_requirements=["trained_dataset_model"],
+            evidence_requirements=["30s_telemetry_window", "healthy_baseline"],
             available=True,
             ready=False,
-            readiness_detail="Not trained yet (awaiting labeled dataset)",
+            readiness_detail="Not trained yet (awaiting RCAEval dataset training)",
         )
 
         if self.model_path and self.model_path.exists():
-            self.load(self.model_path)
+            self.load_persisted(self.model_path)
 
-    @classmethod
-    def extract_row_features(cls, row: dict[str, Any]) -> list[float]:
-        svc = str(row.get("service", "orders")).strip().lower()
-        ver = str(row.get("version", "v1")).strip().lower()
-        health = str(row.get("health", "up")).strip().lower()
-        dep_down = row.get("dep_down_count")
-        if dep_down is None and isinstance(row.get("dependency_health"), dict):
-            dep_down = sum(1 for v in row["dependency_health"].values() if v == "down")
-        return [
-            SERVICE_INDEX.get(svc, 1.0),
-            1.0 if ver != "v1" else 0.0,
-            1.0 if health == "up" else 0.0,
-            float(row.get("rps") if row.get("rps") is not None else 0.0),
-            float(row.get("p95_ms") if row.get("p95_ms") is not None else 0.0),
-            float(row.get("error_rate") if row.get("error_rate") is not None else 0.0),
-            float(row.get("cpu_pct") if row.get("cpu_pct") is not None else 0.0),
-            float(row.get("memory_mb") if row.get("memory_mb") is not None else 0.0),
-            float(dep_down if dep_down is not None else 0.0),
-        ]
-
-    @classmethod
-    def extract_incident_features(
-        cls, incident: Incident, root_telemetry: Optional[Telemetry] = None
-    ) -> list[float]:
-        dep_down = sum(1 for v in incident.context.dependency_health.values() if v == "down")
-        extra_metrics = (incident.context.model_extra or {}).get("root_metrics") or {}
-        row = {
-            "service": incident.root_service,
-            "version": incident.version,
-            "health": (
-                root_telemetry.health
-                if root_telemetry
-                else ("down" if incident.symptom == "service_down" else "up")
-            ),
-            "rps": root_telemetry.rps if root_telemetry else extra_metrics.get("rps", 2.0),
-            "p95_ms": (
-                root_telemetry.p95_ms
-                if root_telemetry
-                else extra_metrics.get(
-                    "p95_ms", 500.0 if "latency" in incident.symptom else 100.0
-                )
-            ),
-            "error_rate": (
-                root_telemetry.error_rate
-                if root_telemetry
-                else extra_metrics.get(
-                    "error_rate", 0.35 if "error" in incident.symptom else 0.0
-                )
-            ),
-            "cpu_pct": root_telemetry.cpu_pct if root_telemetry else extra_metrics.get("cpu_pct", 0.0),
-            "memory_mb": (
-                root_telemetry.memory_mb if root_telemetry else extra_metrics.get("memory_mb", 0.0)
-            ),
-            "dep_down_count": dep_down,
-        }
-        return cls.extract_row_features(row)
-
-    def fit_model(
-        self,
-        X: np.ndarray,
-        y: list[str],
-        *,
-        label_action_map: dict[str, dict[str, Any]],
-        n_estimators: int = 120,
-        validation_accuracy: Optional[float] = None,
-        validation_samples: int = 0,
-    ) -> None:
-        clf = RandomForestClassifier(
-            n_estimators=n_estimators,
-            random_state=42,
-            class_weight="balanced",
-        )
-        clf.fit(X, y)
-        self.set_trained_artifact(
-            clf=clf,
-            label_action_map=label_action_map,
-            training_samples=int(X.shape[0]),
-            validation_accuracy=validation_accuracy,
-            validation_samples=validation_samples,
-        )
-
-    def set_trained_artifact(
-        self,
-        *,
-        clf: RandomForestClassifier,
-        label_action_map: dict[str, dict[str, Any]],
-        training_samples: int,
-        validation_accuracy: Optional[float] = None,
-        validation_samples: int = 0,
-    ) -> None:
-        self._model = clf
-        self._label_action_map = dict(label_action_map)
-        self._classes = [str(c) for c in clf.classes_]
-        self.info.ready = True
-        acc_str = (
-            f", val_acc={validation_accuracy * 100:.1f}% (n={validation_samples})"
-            if validation_accuracy is not None
-            else ""
-        )
-        self.info.readiness_detail = (
-            f"Trained ({clf.n_estimators} trees, {training_samples} samples{acc_str})"
-        )
-        self.info.metadata = {
-            "training_samples": training_samples,
-            "validation_samples": validation_samples,
-            "validation_accuracy": validation_accuracy,
-            "n_estimators": int(clf.n_estimators),
-            "classes": self._classes,
-        }
-        if self.model_path:
-            self.save(self.model_path)
-
-    def save(self, path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("wb") as fh:
-            pickle.dump(
-                {
-                    "model": self._model,
-                    "label_action_map": self._label_action_map,
-                    "metadata": self.info.metadata,
-                },
-                fh,
-            )
-
-    def load(self, path: Path) -> bool:
+    def load_persisted(self, path: Path) -> bool:
         try:
-            with path.open("rb") as fh:
-                blob = pickle.load(fh)
-            clf: RandomForestClassifier = blob["model"]
-            meta: dict[str, Any] = blob.get("metadata") or {}
-            self._model = clf
-            self._label_action_map = blob.get("label_action_map") or {}
-            self._classes = [str(c) for c in clf.classes_]
-            self.info.ready = True
-            self.info.metadata = meta
-            val_acc = meta.get("validation_accuracy")
-            val_n = meta.get("validation_samples", 0)
-            train_n = meta.get("training_samples", 0)
-            acc_str = f", val_acc={val_acc * 100:.1f}% (n={val_n})" if val_acc is not None else ""
-            self.info.readiness_detail = f"Loaded ({clf.n_estimators} trees, {train_n} samples{acc_str})"
-            return True
+            blob = joblib.load(path)
         except Exception:
-            self._model = None
+            try:
+                with path.open("rb") as fh:
+                    blob = pickle.load(fh)
+            except Exception:
+                self.info.ready = False
+                return False
+
+        if not isinstance(blob, dict) or "pipeline" not in blob:
             self.info.ready = False
             return False
+
+        self._pipeline = blob["pipeline"]
+        self._classes = [str(c) for c in blob.get("classes", [])]
+        self._supported_classes = set(blob.get("supported_classes") or self._classes)
+        self._feature_names = list(blob.get("feature_names") or FEATURE_NAMES)
+        self._preprocessing_version = str(blob.get("preprocessing_version") or PREPROCESSING_VERSION)
+        if "abstention_threshold" in blob:
+            self.abstention_threshold = float(blob["abstention_threshold"])
+
+        meta: dict[str, Any] = dict(blob.get("metadata") or {})
+        if self.metadata_path and self.metadata_path.exists():
+            try:
+                meta = json.loads(self.metadata_path.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+
+        self.info.ready = True
+        self.info.metadata = meta
+        macro_f1 = meta.get("test_metrics", {}).get("macro_f1")
+        f1_str = f", test_macro_F1={macro_f1:.3f}" if isinstance(macro_f1, (int, float)) else ""
+        self.info.readiness_detail = (
+            f"Trained on RCAEval ({len(self._classes)} classes, threshold={self.abstention_threshold:.2f}{f1_str})"
+        )
+        return True
+
+    def _evidence_contradicts(
+        self, predicted_class: str, feat_dict: dict[str, float], incident: Incident
+    ) -> Optional[str]:
+        """Reject predictions when observed incident evidence contradicts the predicted failure."""
+        if incident.version != "v1" and "checkout_handler_error" in incident.context.log_signatures:
+            return "Release regression evidence (version != v1) contradicts resource failure class"
+        if incident.symptom == "service_down":
+            return "Service is down; health outage takes precedence over resource classification"
+
+        cpu_ratio = feat_dict.get("cpu_ratio", math.nan)
+        mem_ratio = feat_dict.get("mem_ratio", math.nan)
+        mem_slope = feat_dict.get("mem_slope_mb_per_s", math.nan)
+        lat_ratio = feat_dict.get("latency_ratio", math.nan)
+
+        if predicted_class == "cpu_overload" and not math.isnan(cpu_ratio) and cpu_ratio < 1.25:
+            return f"Predicted cpu_overload contradicted by cpu_ratio={cpu_ratio:.2f} (< 1.25)"
+        if predicted_class == "memory_pressure" and not math.isnan(mem_ratio) and mem_ratio < 1.15 and (math.isnan(mem_slope) or mem_slope <= 0.0):
+            return f"Predicted memory_pressure contradicted by mem_ratio={mem_ratio:.2f}"
+        if predicted_class in {"network_delay", "packet_loss"} and not math.isnan(lat_ratio) and lat_ratio < 1.2:
+            return f"Predicted {predicted_class} contradicted by normal latency_ratio={lat_ratio:.2f}"
+        return None
+
+    def classify_window(
+        self,
+        feat_dict: dict[str, float],
+        *,
+        incident: Optional[Incident] = None,
+    ) -> dict[str, Any]:
+        """Classify a 25-feature dict with abstention, support check, and evidence checks."""
+        if not self.info.ready or self._pipeline is None:
+            return {
+                "ready": False,
+                "accepted": False,
+                "abstained": True,
+                "predicted_class": None,
+                "confidence": None,
+                "reason": self.info.readiness_detail,
+            }
+
+        # Require core telemetry features to be non-missing
+        core_keys = ("cpu_mean", "mem_mean_mb", "latency_mean_ms")
+        missing_core = [k for k in core_keys if math.isnan(feat_dict.get(k, math.nan))]
+        if len(missing_core) >= 2:
+            return {
+                "ready": True,
+                "accepted": False,
+                "abstained": True,
+                "predicted_class": None,
+                "confidence": None,
+                "reason": f"Abstained: missing required telemetry features {missing_core}",
+            }
+
+        vec = features_dict_to_vector(feat_dict).reshape(1, -1)
+        probs = self._pipeline.predict_proba(vec)[0]
+        classes = [str(c) for c in self._pipeline.classes_]
+        best_idx = int(np.argmax(probs))
+        confidence = round(float(probs[best_idx]), 4)
+        predicted = classes[best_idx]
+
+        self.info.metadata["last_prediction"] = predicted
+        self.info.metadata["last_confidence"] = confidence
+
+        if predicted not in self._supported_classes:
+            self.info.metadata["last_abstained"] = True
+            return {
+                "ready": True,
+                "accepted": False,
+                "abstained": True,
+                "predicted_class": predicted,
+                "confidence": confidence,
+                "reason": f"Abstained: class '{predicted}' has insufficient validation support",
+            }
+
+        if confidence < self.abstention_threshold:
+            self.info.metadata["last_abstained"] = True
+            return {
+                "ready": True,
+                "accepted": False,
+                "abstained": True,
+                "predicted_class": predicted,
+                "confidence": confidence,
+                "reason": (
+                    f"Abstained: confidence {confidence:.2f} < threshold {self.abstention_threshold:.2f} "
+                    f"(top candidate '{predicted}')"
+                ),
+            }
+
+        if incident is not None:
+            contradiction = self._evidence_contradicts(predicted, feat_dict, incident)
+            if contradiction:
+                self.info.metadata["last_abstained"] = True
+                return {
+                    "ready": True,
+                    "accepted": False,
+                    "abstained": True,
+                    "predicted_class": predicted,
+                    "confidence": confidence,
+                    "reason": f"Abstained: {contradiction}",
+                }
+
+        self.info.metadata["last_abstained"] = False
+        return {
+            "ready": True,
+            "accepted": True,
+            "abstained": False,
+            "predicted_class": predicted,
+            "confidence": confidence,
+            "runbook": FAILURE_CATEGORY_RUNBOOK.get(predicted),
+            "reason": f"Classified failure category '{predicted}' (score={confidence:.2f} >= {self.abstention_threshold:.2f})",
+        }
 
     def analyze(
         self,
         incident: Incident,
-        root_telemetry: Optional[Telemetry] = None,
+        *,
+        history: Optional[Sequence[Telemetry]] = None,
+        baseline: Optional[HealthyBaseline] = None,
     ) -> dict[str, Any]:
-        return self.timed_call(self._analyze_impl, incident, root_telemetry)
+        return self.timed_call(self._analyze_impl, incident, history=history, baseline=baseline)
 
     def _analyze_impl(
         self,
         incident: Incident,
-        root_telemetry: Optional[Telemetry] = None,
+        *,
+        history: Optional[Sequence[Telemetry]] = None,
+        baseline: Optional[HealthyBaseline] = None,
     ) -> dict[str, Any]:
-        if not self.info.ready or self._model is None:
-            return {"ready": False, "matched": False, "plan": None, "reason": self.info.readiness_detail}
-
-        vec = np.asarray([self.extract_incident_features(incident, root_telemetry)], dtype=float)
-        probs = self._model.predict_proba(vec)[0]
-        best_idx = int(np.argmax(probs))
-        confidence = float(probs[best_idx])
-        label = str(self._model.classes_[best_idx])
-
-        if confidence < self.min_confidence:
+        if not self.info.ready or self._pipeline is None:
             return {
-                "ready": True,
-                "matched": False,
-                "root_cause": label,
-                "confidence": round(confidence, 4),
-                "plan": None,
-                "reason": f"RandomForest confidence {confidence:.2f} below threshold {self.min_confidence:.2f}",
+                "ready": False,
+                "accepted": False,
+                "abstained": True,
+                "predicted_class": None,
+                "confidence": None,
+                "reason": self.info.readiness_detail,
             }
 
-        action_cfg = self._label_action_map.get(label, {})
-        action_type_str = str(action_cfg.get("action_type", "restart")).lower()
-        if action_type_str not in {a.value for a in ActionType}:
-            action_type_str = "restart"
-        target_svc = str(action_cfg.get("service") or incident.root_service).lower()
-        if target_svc not in ALLOWED_SERVICES:
-            target_svc = incident.root_service
-        target_ver = action_cfg.get("target_version")
-        if action_type_str == ActionType.ROLLBACK.value and not target_ver:
-            target_ver = "v1"
-        if action_type_str != ActionType.ROLLBACK.value:
-            target_ver = None
+        if history:
+            base = baseline or compute_healthy_baseline(
+                cpu_pct=[s.cpu_pct for s in history],
+                memory_mb=[s.memory_mb for s in history],
+                latency_ms=[s.p95_ms for s in history],
+                rps=[s.rps for s in history],
+            )
+            feat_dict = extract_telemetry_window_features(history, base)
+            if feat_dict is None:
+                return {
+                    "ready": True,
+                    "accepted": False,
+                    "abstained": True,
+                    "predicted_class": None,
+                    "confidence": None,
+                    "reason": "Abstained: insufficient 30s window samples for RandomForest classification",
+                }
+            return self.classify_window(feat_dict, incident=incident)
 
-        plan = Plan(
-            incident_id=incident.id,
-            root_cause=f"{label} (RandomForest confidence={confidence:.2f})",
-            evidence_ids=[ev.id for ev in incident.evidence],
-            source=PlanSource.SPECIALIST,
-            action=ActionSpec(
-                type=ActionType(action_type_str),
-                service=target_svc,  # type: ignore[arg-type]
-                target_version=target_ver,
-            ),
-            fallback=None,
-        )
+        # If caller supplied precomputed feature_dict in incident.context extra, use it;
+        # otherwise abstain safely rather than fabricating features.
+        extra_feats = (incident.context.model_extra or {}).get("window_features")
+        if isinstance(extra_feats, dict):
+            return self.classify_window(extra_feats, incident=incident)
+
         return {
             "ready": True,
-            "matched": True,
-            "root_cause": label,
-            "confidence": round(confidence, 4),
-            "plan": plan,
-            "reason": f"RandomForest classified root_cause='{label}' (confidence={confidence:.2f})",
+            "accepted": False,
+            "abstained": True,
+            "predicted_class": None,
+            "confidence": None,
+            "reason": "Abstained: 30s window feature vector unavailable at inference time",
         }

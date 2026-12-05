@@ -1,0 +1,236 @@
+{
+  "preprocessing_version": "2.0.0",
+  "window_seconds": 30,
+  "min_window_samples": 3,
+  "min_baseline_samples": 5,
+  "feature_count": 25,
+  "feature_names": [
+    "cpu_mean",
+    "cpu_max",
+    "cpu_std",
+    "cpu_delta",
+    "cpu_ratio",
+    "cpu_zscore",
+    "mem_mean_mb",
+    "mem_max_mb",
+    "mem_std_mb",
+    "mem_slope_mb_per_s",
+    "mem_ratio",
+    "mem_zscore",
+    "latency_mean_ms",
+    "latency_max_ms",
+    "latency_std_ms",
+    "latency_delta_ms",
+    "latency_ratio",
+    "latency_zscore",
+    "rps_mean",
+    "rps_ratio",
+    "rps_delta",
+    "error_rate_mean",
+    "has_error_rate",
+    "cpu_to_mem_ratio",
+    "lat_to_rps_ratio"
+  ],
+  "features": [
+    {
+      "index": 0,
+      "name": "cpu_mean",
+      "dtype": "float64",
+      "unit": "percent",
+      "nullable": true
+    },
+    {
+      "index": 1,
+      "name": "cpu_max",
+      "dtype": "float64",
+      "unit": "percent",
+      "nullable": true
+    },
+    {
+      "index": 2,
+      "name": "cpu_std",
+      "dtype": "float64",
+      "unit": "percent",
+      "nullable": true
+    },
+    {
+      "index": 3,
+      "name": "cpu_delta",
+      "dtype": "float64",
+      "unit": "percent",
+      "nullable": true
+    },
+    {
+      "index": 4,
+      "name": "cpu_ratio",
+      "dtype": "float64",
+      "unit": "ratio",
+      "nullable": true
+    },
+    {
+      "index": 5,
+      "name": "cpu_zscore",
+      "dtype": "float64",
+      "unit": "mad_units",
+      "nullable": true
+    },
+    {
+      "index": 6,
+      "name": "mem_mean_mb",
+      "dtype": "float64",
+      "unit": "MB",
+      "nullable": true
+    },
+    {
+      "index": 7,
+      "name": "mem_max_mb",
+      "dtype": "float64",
+      "unit": "MB",
+      "nullable": true
+    },
+    {
+      "index": 8,
+      "name": "mem_std_mb",
+      "dtype": "float64",
+      "unit": "MB",
+      "nullable": true
+    },
+    {
+      "index": 9,
+      "name": "mem_slope_mb_per_s",
+      "dtype": "float64",
+      "unit": "MB/s",
+      "nullable": true
+    },
+    {
+      "index": 10,
+      "name": "mem_ratio",
+      "dtype": "float64",
+      "unit": "ratio",
+      "nullable": true
+    },
+    {
+      "index": 11,
+      "name": "mem_zscore",
+      "dtype": "float64",
+      "unit": "mad_units",
+      "nullable": true
+    },
+    {
+      "index": 12,
+      "name": "latency_mean_ms",
+      "dtype": "float64",
+      "unit": "ms",
+      "nullable": true
+    },
+    {
+      "index": 13,
+      "name": "latency_max_ms",
+      "dtype": "float64",
+      "unit": "ms",
+      "nullable": true
+    },
+    {
+      "index": 14,
+      "name": "latency_std_ms",
+      "dtype": "float64",
+      "unit": "ms",
+      "nullable": true
+    },
+    {
+      "index": 15,
+      "name": "latency_delta_ms",
+      "dtype": "float64",
+      "unit": "ms",
+      "nullable": true
+    },
+    {
+      "index": 16,
+      "name": "latency_ratio",
+      "dtype": "float64",
+      "unit": "ratio",
+      "nullable": true
+    },
+    {
+      "index": 17,
+      "name": "latency_zscore",
+      "dtype": "float64",
+      "unit": "mad_units",
+      "nullable": true
+    },
+    {
+      "index": 18,
+      "name": "rps_mean",
+      "dtype": "float64",
+      "unit": "req/s",
+      "nullable": true
+    },
+    {
+      "index": 19,
+      "name": "rps_ratio",
+      "dtype": "float64",
+      "unit": "ratio",
+      "nullable": true
+    },
+    {
+      "index": 20,
+      "name": "rps_delta",
+      "dtype": "float64",
+      "unit": "req/s",
+      "nullable": true
+    },
+    {
+      "index": 21,
+      "name": "error_rate_mean",
+      "dtype": "float64",
+      "unit": "fraction_0_to_1",
+      "nullable": true
+    },
+    {
+      "index": 22,
+      "name": "has_error_rate",
+      "dtype": "float64",
+      "unit": "indicator_0_or_1",
+      "nullable": false
+    },
+    {
+      "index": 23,
+      "name": "cpu_to_mem_ratio",
+      "dtype": "float64",
+      "unit": "ratio",
+      "nullable": true
+    },
+    {
+      "index": 24,
+      "name": "lat_to_rps_ratio",
+      "dtype": "float64",
+      "unit": "ratio",
+      "nullable": true
+    }
+  ],
+  "missing_value_strategy": "Preserve missing measurements as NaN during extraction; apply SimpleImputer(strategy='median') fitted exclusively on the training partition inside the scikit-learn inference Pipeline, paired with explicit has_error_rate indicator.",
+  "source_metric_mappings": {
+    "RE1-OB": {
+      "cpu_pct": "<service>_cpu (%)",
+      "memory_mb": "<service>_mem (bytes / 1024^2 -> MB)",
+      "latency_ms": "<service>_latency or <service>_latency-90 (seconds * 1000 -> ms)",
+      "rps": "<service>_load or <service>_workload",
+      "error_rate": "<service>_error (when column exists, else NaN)"
+    },
+    "RE2-OB": {
+      "cpu_pct": "<service>_cpu (%)",
+      "memory_mb": "<service>_mem (bytes / 1024^2 -> MB)",
+      "latency_ms": "<service>_latency-90 (seconds * 1000 -> ms)",
+      "rps": "<service>_workload",
+      "error_rate": "<service>_error (when column exists, else NaN)"
+    },
+    "SentinelLoop_Runtime": {
+      "cpu_pct": "Telemetry.cpu_pct (%)",
+      "memory_mb": "Telemetry.memory_mb (MB)",
+      "latency_ms": "Telemetry.p95_ms (ms)",
+      "rps": "Telemetry.rps (req/s)",
+      "error_rate": "Telemetry.error_rate (0..1 or null)"
+    }
+  },
+  "supported_inference_conditions": "At least 3 telemetry samples within a 30-second window and >=5 prior healthy baseline samples (or fallback to pre-fitted training imputer when a metric is unavailable)."
+}

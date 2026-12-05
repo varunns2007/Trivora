@@ -207,8 +207,12 @@ async def run_controlled_benchmark(
     repetitions: int = 3,
     output_csv: Optional[str] = None,
     gemini_transport: Any = None,
+    live_gemini: bool = False,
 ) -> dict[str, Any]:
-    """Run controlled comparison between llm_first and memory_adaptive modes."""
+    """Run controlled Benchmark B comparison between llm_first and memory_adaptive modes.
+
+    Clearly distinguishes simulated external Gemini latency from live API calls.
+    """
     scenarios = [
         ("T03_unfamiliar_cold", "ambiguous"),
         ("T04_repeat_known_warm", "ambiguous"),
@@ -217,9 +221,10 @@ async def run_controlled_benchmark(
         ("T07_changed_context", "changed_context"),
     ]
 
-    if gemini_transport is None:
-        # Simulated bounded-latency Gemini JSON responder representing an external ~450ms API call
-        # when no live API key is supplied to the isolated benchmark harness.
+    is_simulated = (not live_gemini) and (gemini_transport is None)
+    if gemini_transport is None and not live_gemini:
+        # Simulated bounded-latency Gemini JSON responder representing an external ~180ms API call
+        # clearly tagged as simulated so it is never conflated with production Gemini API latency.
         import json
 
         async def _bench_gemini(prompt: str, timeout: float) -> tuple[str, int]:
@@ -250,7 +255,7 @@ async def run_controlled_benchmark(
                 normalizer = TelemetryNormalizer()
                 detector = IncidentDetector(normalizer=normalizer)
                 registry = ModelRegistry()
-                gemini = GeminiProvider(transport=gemini_transport)
+                gemini = GeminiProvider(transport=gemini_transport) if not live_gemini else GeminiProvider()
                 router = ModelRouter(registry=registry, gemini=gemini)
                 memory = HierarchicalMemory(db=db)
                 policy = SafetyPolicy(cooldown_seconds=0.0)
@@ -362,6 +367,10 @@ async def run_controlled_benchmark(
                 writer.writerow({k: r[k] for k in fieldnames})
 
     summary = summarize_benchmarks(rows)
+    summary["benchmark_type"] = (
+        "live_gemini_memory_benchmark" if live_gemini else "simulated_gemini_memory_benchmark"
+    )
+    summary["simulated_gemini"] = is_simulated
     return {"rows": rows, "summary": summary}
 
 

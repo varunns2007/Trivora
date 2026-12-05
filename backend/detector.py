@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import uuid
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 from backend.fingerprint import build_feature_vector, compute_fingerprint
 from backend.intelligence.specialists.dependency_graph import DependencyGraphRCA
 from backend.intelligence.specialists.isolation_forest import IsolationForestSpecialist
 from backend.intelligence.specialists.statistical import StatisticalAnomalyDetector
-from backend.intelligence.specialists.trend_predictor import ResourceTrendPredictor
 from backend.schemas import (
     EvidenceItem,
     HealthState,
@@ -23,24 +22,23 @@ from backend.schemas import (
     utc_now_iso,
 )
 from backend.telemetry import TelemetryNormalizer
+from training.feature_extraction import extract_telemetry_window_features
 
 
 class IncidentDetector:
-    """Runs statistical, ML, trend, and dependency RCA to emit correlated Incidents."""
+    """Runs statistical, IsolationForest, and dependency RCA to emit correlated Incidents."""
 
     def __init__(
         self,
         normalizer: Optional[TelemetryNormalizer] = None,
         statistical: Optional[StatisticalAnomalyDetector] = None,
         isolation_forest: Optional[IsolationForestSpecialist] = None,
-        trend_predictor: Optional[ResourceTrendPredictor] = None,
         dependency_rca: Optional[DependencyGraphRCA] = None,
         active_services_provider: Optional[Callable[[], set[str]]] = None,
     ) -> None:
         self.normalizer = normalizer or TelemetryNormalizer()
         self.statistical = statistical or StatisticalAnomalyDetector()
         self.isolation_forest = isolation_forest or IsolationForestSpecialist()
-        self.trend_predictor = trend_predictor or ResourceTrendPredictor()
         self.dependency_rca = dependency_rca or DependencyGraphRCA()
         self._active_services_provider = active_services_provider
 
@@ -65,13 +63,14 @@ class IncidentDetector:
             svc: self.normalizer.baselines(svc) for svc in latest_by_service
         }
 
-        # Feed healthy samples to Model B (IsolationForest) only when no incident is active
+        # Feed healthy samples to Model B (IsolationForest) only when not using pre-trained
+        # artifact and no incident is active
         for sample in samples:
             self.isolation_forest.observe_healthy(sample, active_incident=has_active_incident)
 
         # Model A — Mandatory deterministic statistical anomaly detector
         stat_result = self.statistical.analyze(samples, baselines_by_service)
-        anomalies: dict[str, dict] = dict(stat_result.get("anomalies") or {})
+        anomalies: dict[str, dict[str, Any]] = dict(stat_result.get("anomalies") or {})
 
         # Corroborate single-probe downstream outage when an upstream dependent is already failing
         if anomalies:
@@ -90,17 +89,27 @@ class IncidentDetector:
                             ],
                         }
 
-        # Model B — Multivariate Isolation Forest supplement (never replaces hard outage rules)
-        if not anomalies and self.isolation_forest.info.ready:
+        # Model B — Isolation Forest multivariate evaluation (never replaces hard outage rules)
+        iso_by_service: dict[str, dict[str, Any]] = {}
+        if self.isolation_forest.info.ready:
             for sample in samples:
-                iso_res = self.isolation_forest.analyze(sample)
-                if iso_res.get("anomalous") and (
-                    (sample.error_rate or 0.0) > 0.05 or (sample.p95_ms or 0.0) > 300.0
+                hist = self.normalizer.history(sample.service) or [sample]
+                base_obj = self.normalizer.healthy_baseline_obj(sample.service)
+                iso_res = self.isolation_forest.analyze(
+                    sample,
+                    history=hist,
+                    baseline=base_obj,
+                )
+                iso_by_service[sample.service] = iso_res
+                if (
+                    sample.service not in anomalies
+                    and iso_res.get("anomalous")
+                    and ((sample.error_rate or 0.0) > 0.05 or (sample.p95_ms or 0.0) > 300.0)
                 ):
                     anomalies[sample.service] = {
                         "service": sample.service,
                         "symptom": "multivariate_anomaly",
-                        "reasons": [iso_res.get("reason", "Multivariate anomaly detected")],
+                        "reasons": [iso_res.get("reason", "IsolationForest flagged multivariate anomaly")],
                     }
 
         if not anomalies:
@@ -149,12 +158,8 @@ class IncidentDetector:
                     f"Upstream {svc} affected ({', '.join(anomalies[svc].get('reasons', []))})",
                 )
 
-        # Model C — Resource trend signal (advisory evidence when warning triggers)
-        svc_history = self.normalizer.history(root_service)
-        if svc_history:
-            trend = self.trend_predictor.analyze(svc_history)
-            if trend.get("warning"):
-                _add_ev("trend", str(trend.get("reason")))
+        if root_service in iso_by_service and iso_by_service[root_service].get("anomalous"):
+            _add_ev("anomaly", str(iso_by_service[root_service].get("reason")))
 
         dep_health: dict[str, HealthState] = {
             dep: (latest_by_service[dep].health if dep in latest_by_service else "unknown")
@@ -162,6 +167,11 @@ class IncidentDetector:
         }
         traffic_band: TrafficBand = self.normalizer.classify_traffic_band(root_sample)
         vec, mask = build_feature_vector(root_sample, baselines_by_service.get(root_service, {}))
+
+        # Shared 25-feature vector for Random Forest classification
+        root_hist = self.normalizer.history(root_service) or [root_sample]
+        root_base_obj = self.normalizer.healthy_baseline_obj(root_service)
+        window_feats = extract_telemetry_window_features(root_hist, root_base_obj)
 
         fingerprint, _ = compute_fingerprint(
             service=root_service,
@@ -191,12 +201,7 @@ class IncidentDetector:
                 log_signatures=list(root_sample.log_signatures),
                 feature_vector=vec,
                 feature_mask=mask,
-                root_metrics={
-                    "rps": root_sample.rps,
-                    "p95_ms": root_sample.p95_ms,
-                    "error_rate": root_sample.error_rate,
-                    "cpu_pct": root_sample.cpu_pct,
-                    "memory_mb": root_sample.memory_mb,
-                },
+                window_features=window_feats,
+                isolation_forest=iso_by_service.get(root_service),
             ),
         )

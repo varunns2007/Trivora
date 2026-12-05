@@ -36,6 +36,9 @@ export function PerformanceAnalytics({ benchmarks, onRefresh }: Props) {
   };
 
   const modes = benchmarks?.summary?.modes;
+  const benchA = benchmarks?.benchmark_a_ml;
+  const benchC = benchmarks?.benchmark_c_adaption;
+  const isSimulated = benchmarks?.summary?.simulated_gemini !== false;
   const chartData = modes
     ? Object.entries(modes).map(([modeName, m]) => ({
         mode: modeName === "llm_first" ? "LLM-First Baseline" : "Memory-Adaptive",
@@ -72,6 +75,72 @@ export function PerformanceAnalytics({ benchmarks, onRefresh }: Props) {
       {err && (
         <div className="rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs px-4 py-3">
           {err}
+        </div>
+      )}
+
+      {/* Benchmark A: Numerical ML Model Evaluation (Held-out RCAEval) */}
+      {benchA && (
+        <div className="rounded-xl bg-[#0b1220] border border-slate-800 p-5 space-y-3">
+          <div className="flex items-center justify-between">
+            <h3 className="text-sm font-semibold text-slate-100">
+              Benchmark A — Held-Out RCAEval ML Model Evaluation (RE1-OB + RE2-OB)
+            </h3>
+            <span className="text-[11px] font-mono text-emerald-300">
+              Zero run leakage (70/15/15 split)
+            </span>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+            {benchA.isolation_forest && (
+              <div className="bg-[#060b14] rounded-lg p-4 border border-slate-800 space-y-2">
+                <div className="font-semibold text-purple-300">Isolation Forest (Test Set)</div>
+                <div className="grid grid-cols-3 gap-2">
+                  <StatMini
+                    label="F1-Score"
+                    value={String((benchA.isolation_forest.test_metrics as Record<string, unknown>)?.f1 ?? "—")}
+                  />
+                  <StatMini
+                    label="Recall"
+                    value={String((benchA.isolation_forest.test_metrics as Record<string, unknown>)?.recall ?? "—")}
+                  />
+                  <StatMini
+                    label="False Pos Rate"
+                    value={String((benchA.isolation_forest.test_metrics as Record<string, unknown>)?.fpr ?? "—")}
+                  />
+                </div>
+              </div>
+            )}
+            {benchA.random_forest_rca && (
+              <div className="bg-[#060b14] rounded-lg p-4 border border-slate-800 space-y-2">
+                <div className="font-semibold text-cyan-300">Random Forest (Test Set)</div>
+                <div className="grid grid-cols-3 gap-2">
+                  <StatMini
+                    label="Macro F1"
+                    value={String((benchA.random_forest_rca.test_metrics as Record<string, unknown>)?.macro_f1 ?? "—")}
+                  />
+                  <StatMini
+                    label="Accepted Acc."
+                    value={String((benchA.random_forest_rca.test_metrics as Record<string, unknown>)?.accepted_accuracy ?? "—")}
+                  />
+                  <StatMini
+                    label="Coverage"
+                    value={String((benchA.random_forest_rca.test_metrics as Record<string, unknown>)?.classification_coverage ?? "—")}
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Benchmark C: Adaption Knowledge Validation */}
+      {benchC && Boolean(benchC.dataset_validation) && (
+        <div className="rounded-xl bg-[#0b1220] border border-slate-800 p-5 space-y-2 text-xs">
+          <h3 className="text-sm font-semibold text-slate-100">
+            Benchmark C — Adaption Knowledge Validation Summary
+          </h3>
+          <div className="text-slate-300 font-mono">
+            {JSON.stringify(benchC.dataset_validation)}
+          </div>
         </div>
       )}
 
@@ -183,6 +252,7 @@ export function PerformanceAnalytics({ benchmarks, onRefresh }: Props) {
 
           {benchmarks.summary?.pricing_assumptions && (
             <div className="text-[11px] text-slate-500 bg-[#0b1220] rounded-lg px-4 py-2.5 border border-slate-800">
+              Mode: {isSimulated ? "Controlled Simulation Benchmark (simulated Gemini latency)" : "Live Gemini API Benchmark"} ·{" "}
               Pricing assumption: {String(benchmarks.summary.pricing_assumptions.note || "")} (Input $
               {String(benchmarks.summary.pricing_assumptions.gemini_input_usd_per_1m_tokens)}/1M, Output $
               {String(benchmarks.summary.pricing_assumptions.gemini_output_usd_per_1m_tokens)}/1M)

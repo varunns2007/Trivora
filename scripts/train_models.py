@@ -1,15 +1,21 @@
-"""Train Isolation Forest (anomaly detection) and Random Forest (root-cause classification)
-from a user-provided CSV, JSON, or JSONL dataset with 1-second terminal progress updates.
+"""SentinelLoop ML Training & Evaluation Pipeline (Isolation Forest + Random Forest).
 
-Usage:
-  python scripts/train_models.py --dataset path/to/dataset.csv
+Supports:
+  1. RCAEval RE1-OB and RE2-OB archives / extracted folders:
+       python scripts/train_models.py --re1 datasets/raw/RE1-OB.zip --re2 datasets/raw/RE2-OB.zip
+  2. Custom CSV/JSON/JSONL telemetry datasets (legacy single-file mode):
+       python scripts/train_models.py --dataset path/to/dataset.csv
+
+Prints genuine 1-second progress updates in the terminal without fabricating ETAs.
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
+import pickle
 import sys
 import threading
 import time
@@ -17,150 +23,72 @@ from pathlib import Path
 from typing import Any, Optional
 
 import numpy as np
+import pandas as pd
 from sklearn.ensemble import IsolationForest, RandomForestClassifier
+from sklearn.impute import SimpleImputer
 from sklearn.metrics import accuracy_score
 from sklearn.model_selection import train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from backend.intelligence.specialists.isolation_forest import (
+    DEFAULT_IF_META_PATH,
     DEFAULT_IF_MODEL_PATH,
     IsolationForestSpecialist,
 )
 from backend.intelligence.specialists.random_forest_rca import (
+    DEFAULT_RF_META_PATH,
     DEFAULT_RF_MODEL_PATH,
     RandomForestRCASpecialist,
 )
+from training.evaluate_models import (
+    train_and_evaluate_isolation_forest,
+    train_and_evaluate_random_forest,
+)
+from training.feature_extraction import (
+    FEATURE_NAMES,
+    HealthyBaseline,
+    extract_window_features,
+    features_dict_to_vector,
+    write_feature_schema_and_report,
+)
+from training.inspect_datasets import inspect_all
+from training.preprocess import preprocess_all_runs
+from training.split_datasets import split_by_incident_run
 
 
-def _first(row: dict[str, Any], keys: tuple[str, ...], default: Any = None) -> Any:
-    lower_map = {str(k).strip().lower(): v for k, v in row.items()}
-    for k in keys:
-        if k in lower_map and lower_map[k] not in ("", None, "null", "NaN", "nan"):
-            return lower_map[k]
-    return default
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
 
 
-def _to_float(val: Any, default: float = 0.0) -> float:
-    if val is None or val == "":
-        return default
-    try:
-        return float(val)
-    except (TypeError, ValueError):
-        return default
-
-
-def load_dataset(path: Path) -> list[dict[str, Any]]:
-    if not path.exists():
-        raise FileNotFoundError(f"Dataset file not found: {path}")
-
-    suffix = path.suffix.lower()
-    if suffix == ".csv":
-        with path.open("r", encoding="utf-8-sig", newline="") as fh:
-            return list(csv.DictReader(fh))
-    if suffix == ".jsonl":
-        rows: list[dict[str, Any]] = []
-        with path.open("r", encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if line:
-                    rows.append(json.loads(line))
-        return rows
-    if suffix == ".json":
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(data, list):
-            return data
-        if isinstance(data, dict) and isinstance(data.get("rows"), list):
-            return data["rows"]
-        raise ValueError("JSON dataset must be a list of objects or {'rows': [...]}")
-    raise ValueError(f"Unsupported dataset format '{suffix}'. Use .csv, .json, or .jsonl")
-
-
-def normalize_records(raw_rows: list[dict[str, Any]]) -> tuple[list[list[float]], list[dict[str, Any]]]:
-    """Split raw dataset rows into healthy IsolationForest vectors and labeled RCA samples."""
-    healthy_vectors: list[list[float]] = []
-    labeled_rows: list[dict[str, Any]] = []
-
-    for row in raw_rows:
-        service = str(_first(row, ("service", "root_service", "target_service"), "orders")).strip().lower()
-        if service not in {"gateway", "orders", "inventory"}:
-            service = "orders"
-        version = str(_first(row, ("version", "release", "app_version"), "v1")).strip()
-        raw_health = str(_first(row, ("health", "status"), "up")).strip().lower()
-        health = "down" if raw_health in {"down", "unhealthy", "failed", "0", "false"} else "up"
-
-        rps = _to_float(_first(row, ("rps", "requests_per_sec", "request_rate"), 2.0), 2.0)
-        p95_ms = _to_float(_first(row, ("p95_ms", "p95_latency_ms", "latency_ms", "response_time_ms"), 35.0), 35.0)
-        error_rate = _to_float(_first(row, ("error_rate", "err_rate", "failure_rate"), 0.0), 0.0)
-        if error_rate > 1.0:
-            error_rate = min(1.0, error_rate / 100.0)
-        cpu_pct = _to_float(_first(row, ("cpu_pct", "cpu", "cpu_percent"), 0.0), 0.0)
-        memory_mb = _to_float(_first(row, ("memory_mb", "mem_mb", "memory"), 0.0), 0.0)
-        dep_down = _to_float(_first(row, ("dep_down_count", "downstream_down"), 0.0), 0.0)
-
-        label_raw = _first(row, ("root_cause", "cause", "label", "fault_type", "incident_type", "symptom"))
-        is_healthy_raw = _first(row, ("is_healthy", "healthy"))
-        is_anomaly_raw = _first(row, ("is_anomaly", "anomaly"))
-
-        label_str = str(label_raw).strip() if label_raw is not None else ""
-        is_healthy = False
-        if is_healthy_raw is not None:
-            is_healthy = str(is_healthy_raw).strip().lower() in {"1", "true", "yes", "healthy"}
-        elif is_anomaly_raw is not None:
-            is_healthy = str(is_anomaly_raw).strip().lower() in {"0", "false", "no"}
-        elif label_str.lower() in {"healthy", "normal", "none", "ok", ""}:
-            is_healthy = (health == "up" and error_rate <= 0.05 and p95_ms <= 350.0)
-
-        if is_healthy:
-            healthy_vectors.append([rps, p95_ms, error_rate, cpu_pct, memory_mb])
-
-        if label_str and label_str.lower() not in {"healthy", "normal", "none", "ok"}:
-            action_raw = str(_first(row, ("action", "recommended_action", "remediation"), "")).strip().lower()
-            if action_raw not in {"restart", "rollback", "scale"}:
-                action_raw = "rollback" if version != "v1" else "restart"
-            target_ver = _first(row, ("target_version",), "v1" if action_raw == "rollback" else None)
-
-            labeled_rows.append(
-                {
-                    "features": RandomForestRCASpecialist.extract_row_features(
-                        {
-                            "service": service,
-                            "version": version,
-                            "health": health,
-                            "rps": rps,
-                            "p95_ms": p95_ms,
-                            "error_rate": error_rate,
-                            "cpu_pct": cpu_pct,
-                            "memory_mb": memory_mb,
-                            "dep_down_count": dep_down,
-                        }
-                    ),
-                    "label": label_str,
-                    "service": service,
-                    "action_type": action_raw,
-                    "target_version": target_ver,
-                }
-            )
-
-    return healthy_vectors, labeled_rows
-
-
-def train_with_progress(
-    dataset_path: Path,
+def run_rcaeval_pipeline(
     *,
+    re1_zip: Path,
+    re2_zip: Path,
+    extracted_root: Path = Path("datasets/extracted"),
+    processed_dir: Path = Path("datasets/processed"),
     if_out: Path = Path(DEFAULT_IF_MODEL_PATH),
+    if_meta_out: Path = Path(DEFAULT_IF_META_PATH),
     rf_out: Path = Path(DEFAULT_RF_MODEL_PATH),
-    if_trees: int = 100,
-    rf_trees: int = 120,
-    contamination: float = 0.05,
+    rf_meta_out: Path = Path(DEFAULT_RF_META_PATH),
+    reports_dir: Path = Path("reports"),
     tick_seconds: float = 1.0,
 ) -> dict[str, Any]:
-    """Train IsolationForest & RandomForest with real per-second progress output."""
-    status: dict[str, Any] = {
-        "stage": "Loading dataset",
-        "detail": str(dataset_path),
+    """Execute the full 15-step RCAEval pipeline with real 1-second terminal progress."""
+    state: dict[str, Any] = {
+        "stage": "1. Discovering & validating archives",
+        "detail": f"{re1_zip.name}, {re2_zip.name}",
         "done": False,
         "error": None,
         "result": None,
@@ -168,196 +96,236 @@ def train_with_progress(
     lock = threading.Lock()
     started = time.monotonic()
 
-    def _set_status(stage: str, detail: str) -> None:
+    def _set(stage: str, detail: str) -> None:
         with lock:
-            status["stage"] = stage
-            status["detail"] = detail
+            state["stage"] = stage
+            state["detail"] = detail
 
     def _worker() -> None:
         try:
-            raw_rows = load_dataset(dataset_path)
-            _set_status("Preprocessing", f"Normalizing {len(raw_rows)} dataset rows")
-            healthy_vectors, labeled_rows = normalize_records(raw_rows)
+            dataset_hashes = {}
+            for name, p in (("RE1-OB.zip", re1_zip), ("RE2-OB.zip", re2_zip)):
+                if p.exists():
+                    _set("1. Hashing dataset archive", name)
+                    dataset_hashes[name] = _file_sha256(p)
 
-            if len(healthy_vectors) < 5 and len(labeled_rows) < 5:
-                raise ValueError(
-                    f"Dataset too small or missing recognized columns "
-                    f"(healthy={len(healthy_vectors)}, labeled_incidents={len(labeled_rows)})"
+            _set("2-3. Extracting & inspecting datasets", "RE1-OB + RE2-OB")
+            inspect_summary = inspect_all(
+                re1_zip, re2_zip, extracted_root=extracted_root, reports_dir=reports_dir
+            )
+
+            _set("4. Writing shared feature schema", "data/models/feature_schema.json")
+            write_feature_schema_and_report(
+                schema_path=if_out.parent / "feature_schema.json",
+                report_path=reports_dir / "feature_mapping.md",
+            )
+
+            _set("5. Preprocessing 30s windows", f"0/{inspect_summary['total_runs']} runs")
+
+            def _prep_cb(done_runs: int, total_runs: int, win_count: int) -> None:
+                _set(
+                    "5. Preprocessing 30s windows",
+                    f"runs={done_runs}/{total_runs} | extracted_windows={win_count}",
                 )
 
-            summary: dict[str, Any] = {
-                "total_rows": len(raw_rows),
-                "healthy_rows": len(healthy_vectors),
-                "labeled_incident_rows": len(labeled_rows),
+            prep_summary = preprocess_all_runs(
+                extracted_root=extracted_root,
+                processed_dir=processed_dir,
+                progress_cb=_prep_cb,
+            )
+
+            _set("6. Splitting by independent incident runs", "70% train / 15% val / 15% test")
+            eval_df = pd.read_parquet(processed_dir / "evaluation_telemetry.parquet")
+            splits = split_by_incident_run(eval_df, random_state=42)
+
+            _set("7-10. Training & tuning Isolation Forest", "healthy training windows only")
+            if_eval = train_and_evaluate_isolation_forest(
+                eval_df,
+                splits,
+                model_out=if_out,
+                meta_out=if_meta_out,
+                report_out=reports_dir / "isolation_forest_evaluation.json",
+                dataset_hashes=dataset_hashes,
+                status_cb=lambda msg: _set("7-10. Training & evaluating Isolation Forest", msg),
+            )
+
+            _set("8-11. Training & tuning Random Forest", "labeled failure windows")
+            rf_eval = train_and_evaluate_random_forest(
+                eval_df,
+                splits,
+                model_out=rf_out,
+                meta_out=rf_meta_out,
+                report_out=reports_dir / "random_forest_evaluation.json",
+                dataset_hashes=dataset_hashes,
+                status_cb=lambda msg: _set("8-11. Training & evaluating Random Forest", msg),
+            )
+
+            _set("13-15. Validating saved artifacts & runtime compatibility", "loading pkl + sample inference")
+            if_spec = IsolationForestSpecialist(model_path=str(if_out), metadata_path=str(if_meta_out))
+            rf_spec = RandomForestRCASpecialist(model_path=str(rf_out), metadata_path=str(rf_meta_out))
+            assert if_spec.info.ready and rf_spec.info.ready
+
+            sample_row = eval_df[eval_df["is_anomaly"] == 1].iloc[0]
+            sample_feat = {name: float(sample_row[name]) for name in FEATURE_NAMES}
+            if_sample = if_spec.score_feature_vector(features_dict_to_vector(sample_feat))
+            rf_sample = rf_spec.classify_window(sample_feat)
+
+            final_res = {
+                "dataset_hashes": dataset_hashes,
+                "inspection": {
+                    "total_runs": inspect_summary["total_runs"],
+                    "re1_runs": inspect_summary["re1_ob"]["run_count"],
+                    "re2_runs": inspect_summary["re2_ob"]["run_count"],
+                },
+                "preprocessing": prep_summary,
+                "splits": splits.metadata,
+                "isolation_forest": {
+                    "artifact": str(if_out),
+                    "hyperparameters": if_eval["hyperparameters"],
+                    "threshold": if_eval["decision_threshold"],
+                    "test_metrics": if_eval["test_metrics"],
+                    "sample_inference": {"anomalous": if_sample[0], "score": if_sample[1]},
+                },
+                "random_forest_rca": {
+                    "artifact": str(rf_out),
+                    "hyperparameters": rf_eval["hyperparameters"],
+                    "abstention_threshold": rf_eval["abstention_threshold"],
+                    "supported_classes": rf_eval["supported_classes"],
+                    "test_metrics": rf_eval["test_metrics"],
+                    "sample_inference": {
+                        "predicted_class": rf_sample.get("predicted_class"),
+                        "confidence": rf_sample.get("confidence"),
+                        "accepted": rf_sample.get("accepted"),
+                    },
+                },
             }
-
-            # 1. Train Isolation Forest incrementally (warm_start) on healthy samples
-            if len(healthy_vectors) >= 5:
-                arr = np.asarray(healthy_vectors, dtype=float)
-                means = arr.mean(axis=0)
-                stds = np.where(arr.std(axis=0) > 1e-6, arr.std(axis=0), 1.0)
-                scaled = (arr - means) / stds
-
-                if_clf = IsolationForest(
-                    n_estimators=10,
-                    warm_start=True,
-                    contamination=contamination,
-                    random_state=42,
-                )
-                step = max(10, if_trees // 5)
-                for n_est in range(step, if_trees + 1, step):
-                    if_clf.set_params(n_estimators=n_est)
-                    if_clf.fit(scaled)
-                    _set_status(
-                        "Training Isolation Forest",
-                        f"trees={n_est}/{if_trees} | healthy_samples={len(healthy_vectors)}",
-                    )
-                if if_clf.n_estimators != if_trees:
-                    if_clf.set_params(n_estimators=if_trees)
-                    if_clf.fit(scaled)
-
-                if_out.parent.mkdir(parents=True, exist_ok=True)
-                import pickle
-
-                with if_out.open("wb") as fh:
-                    pickle.dump(
-                        {
-                            "model": if_clf,
-                            "means": means,
-                            "stds": stds,
-                            "training_samples": len(healthy_vectors),
-                        },
-                        fh,
-                    )
-                summary["isolation_forest"] = {
-                    "saved_to": str(if_out),
-                    "trees": if_trees,
-                    "training_samples": len(healthy_vectors),
-                }
-
-            # 2. Train Random Forest Root-Cause Classifier incrementally with holdout validation
-            if len(labeled_rows) >= 5:
-                X = np.asarray([r["features"] for r in labeled_rows], dtype=float)
-                y = [r["label"] for r in labeled_rows]
-
-                label_action_map: dict[str, dict[str, Any]] = {}
-                for r in labeled_rows:
-                    label_action_map.setdefault(
-                        r["label"],
-                        {
-                            "service": r["service"],
-                            "action_type": r["action_type"],
-                            "target_version": r["target_version"],
-                        },
-                    )
-
-                unique_classes = set(y)
-                can_stratify = len(unique_classes) > 1 and all(y.count(c) >= 2 for c in unique_classes)
-                if len(labeled_rows) >= 10:
-                    X_train, X_val, y_train, y_val = train_test_split(
-                        X,
-                        y,
-                        test_size=0.2,
-                        random_state=42,
-                        stratify=y if can_stratify else None,
-                    )
-                else:
-                    X_train, X_val, y_train, y_val = X, X, y, y
-
-                rf_clf = RandomForestClassifier(
-                    n_estimators=10,
-                    warm_start=True,
-                    random_state=42,
-                )
-                step = max(10, rf_trees // 6)
-                last_val_acc: Optional[float] = None
-                for n_est in range(step, rf_trees + 1, step):
-                    rf_clf.set_params(n_estimators=n_est)
-                    rf_clf.fit(X_train, y_train)
-                    preds = rf_clf.predict(X_val)
-                    last_val_acc = round(float(accuracy_score(y_val, preds)), 4)
-                    _set_status(
-                        "Training Random Forest RCA",
-                        f"trees={n_est}/{rf_trees} | val_acc={last_val_acc * 100:.1f}% | classes={len(unique_classes)}",
-                    )
-
-                if rf_clf.n_estimators != rf_trees:
-                    rf_clf.set_params(n_estimators=rf_trees)
-                    rf_clf.fit(X_train, y_train)
-                    preds = rf_clf.predict(X_val)
-                    last_val_acc = round(float(accuracy_score(y_val, preds)), 4)
-
-                spec = RandomForestRCASpecialist(model_path=str(rf_out))
-                spec.set_trained_artifact(
-                    clf=rf_clf,
-                    label_action_map=label_action_map,
-                    training_samples=len(X_train),
-                    validation_accuracy=last_val_acc,
-                    validation_samples=len(X_val),
-                )
-                summary["random_forest_rca"] = {
-                    "saved_to": str(rf_out),
-                    "trees": rf_trees,
-                    "training_samples": len(X_train),
-                    "validation_samples": len(X_val),
-                    "validation_accuracy": last_val_acc,
-                    "classes": sorted(unique_classes),
-                }
-
             with lock:
-                status["result"] = summary
-                status["stage"] = "Completed"
-                status["detail"] = "Models saved and ready"
-                status["done"] = True
+                state["result"] = final_res
+                state["stage"] = "Completed"
+                state["detail"] = "Both models trained, evaluated, and verified"
+                state["done"] = True
         except Exception as exc:
             with lock:
-                status["error"] = str(exc)
-                status["done"] = True
+                state["error"] = str(exc)
+                state["done"] = True
 
     worker = threading.Thread(target=_worker, daemon=True)
     worker.start()
 
-    # Emit terminal progress every second while training runs (and final line on finish)
-    last_printed_sec = -1
+    last_sec = -1
     while True:
         elapsed = int(time.monotonic() - started)
         with lock:
-            done = status["done"]
-            stage = status["stage"]
-            detail = status["detail"]
-            err = status["error"]
-            res = status["result"]
+            done = state["done"]
+            stage = state["stage"]
+            detail = state["detail"]
+            err = state["error"]
+            res = state["result"]
 
-        if elapsed > last_printed_sec or done:
-            last_printed_sec = elapsed
+        if elapsed > last_sec or done:
+            last_sec = elapsed
             print(f"[{elapsed:02d}s] {stage}: {detail}", flush=True)
 
         if done:
             if err:
-                raise RuntimeError(f"Training failed: {err}")
+                raise RuntimeError(f"Training pipeline failed: {err}")
             return res  # type: ignore[return-value]
 
         time.sleep(tick_seconds)
 
 
+def _load_custom_rows(path: Path) -> list[dict[str, Any]]:
+    suffix = path.suffix.lower()
+    if suffix == ".csv":
+        with path.open("r", encoding="utf-8-sig", newline="") as fh:
+            return list(csv.DictReader(fh))
+    if suffix == ".jsonl":
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    if suffix == ".json":
+        obj = json.loads(path.read_text(encoding="utf-8"))
+        return obj if isinstance(obj, list) else obj["rows"]
+    raise ValueError(f"Unsupported format: {suffix}")
+
+
+def train_custom_dataset(
+    dataset_path: Path,
+    *,
+    if_out: Path = Path(DEFAULT_IF_MODEL_PATH),
+    rf_out: Path = Path(DEFAULT_RF_MODEL_PATH),
+    tick_seconds: float = 1.0,
+) -> dict[str, Any]:
+    """Legacy CSV/JSON/JSONL dataset trainer mapped onto the shared 25-feature schema."""
+    rows = _load_custom_rows(dataset_path)
+    df = pd.DataFrame(rows)
+    if df.empty:
+        raise ValueError("Custom dataset is empty")
+
+    records: list[dict[str, Any]] = []
+    # Group rows into healthy baseline & failure samples
+    healthy_mask = df.get("root_cause", pd.Series(["healthy"] * len(df))).astype(str).str.lower().isin(
+        {"healthy", "normal", "none", "ok", ""}
+    )
+    h_df = df[healthy_mask]
+    base = HealthyBaseline(
+        cpu_median=float(pd.to_numeric(h_df.get("cpu_pct"), errors="coerce").median()) if "cpu_pct" in h_df else None,
+        cpu_mad=1.0,
+        mem_median_mb=float(pd.to_numeric(h_df.get("memory_mb"), errors="coerce").median()) if "memory_mb" in h_df else None,
+        mem_mad_mb=1.0,
+        latency_median_ms=float(pd.to_numeric(h_df.get("p95_ms"), errors="coerce").median()) if "p95_ms" in h_df else None,
+        latency_mad_ms=5.0,
+        rps_median=float(pd.to_numeric(h_df.get("rps"), errors="coerce").median()) if "rps" in h_df else None,
+        sample_count=len(h_df),
+    )
+
+    for idx, r in df.iterrows():
+        label = str(r.get("root_cause") or r.get("label") or "healthy").strip()
+        is_anom = 0 if label.lower() in {"healthy", "normal", "none", "ok", ""} else 1
+        feats = extract_window_features(
+            timestamps=[float(idx)],
+            cpu_pct=[float(r["cpu_pct"])] if pd.notna(r.get("cpu_pct")) else [None],
+            memory_mb=[float(r["memory_mb"])] if pd.notna(r.get("memory_mb")) else [None],
+            latency_ms=[float(r["p95_ms"])] if pd.notna(r.get("p95_ms")) else [None],
+            rps=[float(r["rps"])] if pd.notna(r.get("rps")) else [None],
+            error_rate=[float(r["error_rate"])] if pd.notna(r.get("error_rate")) else [None],
+            baseline=base,
+        )
+        records.append(
+            {
+                "run_id": f"custom_run_{idx // 5}",
+                "dataset": "custom",
+                "root_service": str(r.get("service") or "orders"),
+                "fault_category": label if is_anom else "healthy",
+                "is_anomaly": is_anom,
+                **feats,
+            }
+        )
+
+    eval_df = pd.DataFrame(records)
+    splits = split_by_incident_run(eval_df, random_state=42)
+    if_eval = train_and_evaluate_isolation_forest(eval_df, splits, model_out=if_out)
+    rf_eval = train_and_evaluate_random_forest(eval_df, splits, model_out=rf_out)
+    return {"isolation_forest": if_eval["test_metrics"], "random_forest_rca": rf_eval["test_metrics"]}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Train SentinelLoop Isolation Forest + Random Forest RCA models with 1s terminal progress."
+        description="Train SentinelLoop Isolation Forest and Random Forest models."
     )
-    parser.add_argument("--dataset", required=True, help="Path to CSV, JSON, or JSONL dataset")
-    parser.add_argument("--if-trees", type=int, default=100, help="Isolation Forest estimators")
-    parser.add_argument("--rf-trees", type=int, default=120, help="Random Forest estimators")
-    parser.add_argument("--contamination", type=float, default=0.05, help="Isolation Forest contamination")
+    parser.add_argument("--re1", type=Path, default=None, help="Path to RE1-OB.zip")
+    parser.add_argument("--re2", type=Path, default=None, help="Path to RE2-OB.zip")
+    parser.add_argument("--dataset", type=Path, default=None, help="Custom CSV/JSON/JSONL dataset")
     args = parser.parse_args()
 
-    result = train_with_progress(
-        Path(args.dataset),
-        if_trees=args.if_trees,
-        rf_trees=args.rf_trees,
-        contamination=args.contamination,
-    )
-    print("\nTraining Summary:")
-    print(json.dumps(result, indent=2))
+    if args.dataset is not None:
+        res = train_custom_dataset(args.dataset)
+        print(json.dumps(res, indent=2))
+        return
+
+    re1 = args.re1 or Path("datasets/raw/RE1-OB.zip")
+    re2 = args.re2 or Path("datasets/raw/RE2-OB.zip")
+    res = run_rcaeval_pipeline(re1_zip=re1, re2_zip=re2)
+    print("\nFinal Training & Held-Out Evaluation Summary:")
+    print(json.dumps(res, indent=2))
 
 
 if __name__ == "__main__":

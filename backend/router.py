@@ -1,7 +1,9 @@
 """Adaptive AI Model Router (Developer 2).
 
-Selects between L1 exact memory, L2 similarity memory, specialist models (A-F),
-Gemini Flash (Model G), and deterministic fallback without calling Gemini unnecessarily.
+Intelligence allocation stages:
+  Stage C — Memory-first (L1 exact cache -> L2 similarity + causal validation)
+  Stage D — Fresh classification (Deterministic release/outage -> Random Forest RCA with abstention)
+  Stage E — Complex investigation (Gemini Flash with Adaption advisory knowledge -> Deterministic fallback)
 """
 
 from __future__ import annotations
@@ -10,6 +12,7 @@ import time
 from typing import Any, Optional
 
 from backend.ai import EvidenceValidator
+from backend.intelligence.adaption.knowledge_store import AdaptionKnowledgeStore
 from backend.intelligence.providers.adaption_interface import AdaptionProvider
 from backend.intelligence.providers.fallback import DeterministicFallbackProvider
 from backend.intelligence.providers.gemini import GeminiProvider
@@ -21,12 +24,18 @@ from backend.intelligence.specialists.random_forest_rca import RandomForestRCASp
 from backend.intelligence.specialists.release_analyzer import ReleaseAnalyzerSpecialist
 from backend.intelligence.specialists.similarity import SimilaritySpecialist
 from backend.intelligence.specialists.statistical import StatisticalAnomalyDetector
-from backend.intelligence.specialists.trend_predictor import ResourceTrendPredictor
-from backend.schemas import Incident, Plan, PlanSource, RoutingDecisionMetadata
+from backend.schemas import (
+    ActionSpec,
+    ActionType,
+    Incident,
+    Plan,
+    PlanSource,
+    RoutingDecisionMetadata,
+)
 
 
 class ModelRouter:
-    """Routes incidents to the optimal intelligence source and logs full routing metadata."""
+    """Routes incidents across hierarchical memory, two trained ML models, deterministic rules, and Gemini."""
 
     def __init__(
         self,
@@ -35,6 +44,7 @@ class ModelRouter:
         local_specialist: Optional[LocalSpecialistProvider] = None,
         fallback_provider: Optional[DeterministicFallbackProvider] = None,
         adaption_provider: Optional[AdaptionProvider] = None,
+        adaption_store: Optional[AdaptionKnowledgeStore] = None,
         validator: Optional[EvidenceValidator] = None,
     ) -> None:
         self.registry = registry or ModelRegistry()
@@ -42,26 +52,25 @@ class ModelRouter:
         self.gemini = gemini or GeminiProvider()
         self.local_specialist = local_specialist or LocalSpecialistProvider(self.release_analyzer)
         self.fallback_provider = fallback_provider or DeterministicFallbackProvider(self.release_analyzer)
-        self.adaption_provider = adaption_provider or AdaptionProvider()
+        self.adaption_store = adaption_store or AdaptionKnowledgeStore()
+        self.adaption_provider = adaption_provider or AdaptionProvider(store=self.adaption_store)
         self.validator = validator or EvidenceValidator()
 
-        # Ensure default registry entries exist
-        if self.registry.get_specialist("statistical_mad") is None:
-            self.registry.register_specialist(StatisticalAnomalyDetector())
+        # Register strictly the two trained ML models + deterministic algorithms + external providers
         if self.registry.get_specialist("isolation_forest") is None:
             self.registry.register_specialist(IsolationForestSpecialist())
-        if self.registry.get_specialist("linear_trend_predictor") is None:
-            self.registry.register_specialist(ResourceTrendPredictor())
+        if self.registry.get_specialist("random_forest_rca") is None:
+            self.registry.register_specialist(RandomForestRCASpecialist())
+        if self.registry.get_specialist("statistical_mad") is None:
+            self.registry.register_specialist(StatisticalAnomalyDetector())
         if self.registry.get_specialist("dependency_graph_rca") is None:
             self.registry.register_specialist(DependencyGraphRCA())
         if self.registry.get_specialist("l2_cosine_similarity") is None:
             self.registry.register_specialist(SimilaritySpecialist())
         if self.registry.get_specialist("release_correlation") is None:
             self.registry.register_specialist(self.release_analyzer)
+
         self.random_forest = self.registry.get_specialist("random_forest_rca")
-        if self.random_forest is None:
-            self.random_forest = RandomForestRCASpecialist()
-            self.registry.register_specialist(self.random_forest)
 
         if self.registry.get_provider("gemini_flash") is None:
             self.registry.register_provider("gemini_flash", self.gemini, self.gemini.info)
@@ -73,9 +82,9 @@ class ModelRouter:
             self.registry.register_provider(
                 "deterministic_fallback", self.fallback_provider, self.fallback_provider.info
             )
-        if self.registry.get_provider("adaption_ai") is None:
+        if self.registry.get_provider("adaption_ai_labs") is None:
             self.registry.register_provider(
-                "adaption_ai", self.adaption_provider, self.adaption_provider.info
+                "adaption_ai_labs", self.adaption_provider, self.adaption_provider.info
             )
 
     @staticmethod
@@ -118,7 +127,7 @@ class ModelRouter:
             )
 
         # ------------------------------------------------------------------
-        # Mode 2: Memory-adaptive mode — Step A: L1 verified exact cache hit
+        # Stage C1: L1 exact cache hit -> bypass L2, Random Forest, and Gemini
         # ------------------------------------------------------------------
         if tier == "l1" and candidate_plan is not None:
             l1_plan = candidate_plan.model_copy(
@@ -147,7 +156,7 @@ class ModelRouter:
                 return l1_plan, meta
 
         # ------------------------------------------------------------------
-        # Step B: L2 similarity memory (advisory candidate; requires causal match)
+        # Stage C2: L2 similarity memory (advisory; requires causal evidence)
         # ------------------------------------------------------------------
         if tier == "l2" and candidate_plan is not None:
             l2_plan = candidate_plan.model_copy(
@@ -177,8 +186,7 @@ class ModelRouter:
                 return l2_plan, meta
 
         # ------------------------------------------------------------------
-        # Step C: Deterministic specialists (Release analyzer, Outage, Latency)
-        # Unless incident is unfamiliar/ambiguous where Gemini RCA adds value
+        # Stage D1: Deterministic specialists (Release regression, hard outage)
         # ------------------------------------------------------------------
         if not self._is_ambiguous_or_unfamiliar(incident):
             spec_plan = await self.local_specialist.diagnose(
@@ -209,12 +217,31 @@ class ModelRouter:
                 return spec_plan, meta
 
         # ------------------------------------------------------------------
-        # Step C2: Trained Random Forest RCA Classifier (if trained & ready)
+        # Stage D2: Random Forest failure classification + reviewed runbook
+        # Abstains if features unavailable, score < threshold, or evidence conflicts
         # ------------------------------------------------------------------
-        if isinstance(self.random_forest, RandomForestRCASpecialist) and self.random_forest.info.ready:
-            rf_res = self.random_forest.analyze(incident)
-            rf_plan = rf_res.get("plan")
-            if rf_res.get("matched") and rf_plan is not None:
+        rf_res: Optional[dict[str, Any]] = None
+        rf_spec = self.registry.get_specialist("random_forest_rca")
+        if isinstance(rf_spec, RandomForestRCASpecialist) and rf_spec.info.ready:
+            rf_res = rf_spec.analyze(incident)
+            if rf_res.get("accepted") and rf_res.get("runbook"):
+                rb = rf_res["runbook"]
+                action_type = ActionType(rb["action_type"])
+                rf_plan = Plan(
+                    incident_id=incident.id,
+                    root_cause=(
+                        f"RandomForest classified {rf_res['predicted_class']} "
+                        f"(score={rf_res['confidence']:.2f}): {rb['rationale']}"
+                    ),
+                    evidence_ids=[ev.id for ev in incident.evidence],
+                    source=PlanSource.SPECIALIST,
+                    action=ActionSpec(
+                        type=action_type,
+                        service=incident.root_service,
+                        target_version=None,
+                    ),
+                    fallback=None,
+                )
                 rf_valid, val_reason = self.validator.validate(rf_plan, incident)
                 if rf_valid and rf_plan.action.type.value not in suppressed:
                     dur = round((time.perf_counter() - started) * 1000.0, 2)
@@ -234,15 +261,21 @@ class ModelRouter:
                     return rf_plan, meta
 
         # ------------------------------------------------------------------
-        # Step D: Gemini Flash investigation (Model G) -> Deterministic fallback
+        # Stage E: Complex investigation -> Gemini Flash + Adaption knowledge
         # ------------------------------------------------------------------
+        extra_reason = (
+            f"RandomForest abstained ({rf_res.get('reason')}); "
+            if rf_res
+            else ""
+        )
         return await self._invoke_gemini_or_fallback(
             incident,
             history,
             suppressed,
             started,
-            reason="Unfamiliar or ambiguous operational failure routed to Gemini Flash RCA",
+            reason=f"{extra_reason}Unfamiliar or complex failure routed to Gemini Flash RCA",
             memory_tier=tier,
+            random_forest_result=rf_res,
         )
 
     async def _invoke_gemini_or_fallback(
@@ -253,15 +286,30 @@ class ModelRouter:
         started: float,
         reason: str,
         memory_tier: str = "miss",
+        random_forest_result: Optional[dict[str, Any]] = None,
     ) -> tuple[Optional[Plan], RoutingDecisionMetadata]:
         gemini_available = self.gemini.is_available()
-        gemini_plan = None
         fallback_reason: Optional[str] = None
+        val_reason = "No Gemini invocation"
+
+        predicted_cls = (
+            random_forest_result.get("predicted_class")
+            if random_forest_result
+            else None
+        )
+        advisory_knowledge = self.adaption_store.retrieve(
+            incident, predicted_class=predicted_cls
+        )
 
         if gemini_available:
             gemini_plan = await self.gemini.diagnose(
                 incident,
-                {"history": history, "suppressed_actions": suppressed},
+                {
+                    "history": history,
+                    "suppressed_actions": suppressed,
+                    "random_forest": random_forest_result,
+                    "adaption_knowledge": advisory_knowledge,
+                },
             )
             valid, val_reason = self.validator.validate(gemini_plan, incident)
             if (
@@ -289,7 +337,6 @@ class ModelRouter:
         else:
             fallback_reason = "GEMINI_API_KEY not configured"
 
-        # Deterministic Fallback when Gemini is unavailable, times out, or fails validation
         fb_plan = await self.fallback_provider.diagnose(
             incident,
             {"history": history, "suppressed_actions": suppressed},

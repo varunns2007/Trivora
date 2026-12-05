@@ -160,7 +160,11 @@ export function App() {
             />
           )}
           {activeTab === "intelligence" && (
-            <AIIntelligence models={data.models} selectedDetail={data.selectedDetail} />
+            <AIIntelligence
+              models={data.models}
+              selectedDetail={data.selectedDetail}
+              onRefresh={() => void data.refresh()}
+            />
           )}
           {activeTab === "memory" && (
             <OperationalMemory memory={data.memory} events={data.events} />

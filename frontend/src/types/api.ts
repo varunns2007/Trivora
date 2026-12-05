@@ -164,11 +164,31 @@ export interface ModelInfo {
   last_latency_ms: number | null;
   last_executed_at: string | null;
   last_error: string | null;
+  metadata?: Record<string, unknown>;
+}
+
+export interface AdaptionSnapshot {
+  connection: {
+    connected: boolean;
+    enabled: boolean;
+    reason: string;
+    visible_datasets?: number;
+  };
+  store: {
+    knowledge_origin: string;
+    approved_entries: number;
+    rejected_entries: number;
+    retrieval_count: number;
+    run_metadata: Record<string, unknown>;
+    evaluation_summary: Record<string, unknown>;
+  };
+  max_rows: number;
 }
 
 export interface ModelsResponse {
   models: ModelInfo[];
   recent_decisions: Array<RoutingDecisionMetadata & { incident_id: string }>;
+  adaption?: AdaptionSnapshot;
 }
 
 export interface MemoryEntry {
@@ -240,7 +260,11 @@ export interface BenchmarkResponse {
   summary: {
     modes: Record<string, BenchmarkSummaryMode>;
     pricing_assumptions: Record<string, unknown>;
+    benchmark_type?: string;
+    simulated_gemini?: boolean;
   } | null;
+  benchmark_a_ml?: Record<string, Record<string, unknown>> | null;
+  benchmark_c_adaption?: Record<string, unknown> | null;
 }
 
 export interface SettingsResponse {

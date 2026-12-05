@@ -20,6 +20,12 @@ from pydantic import BaseModel
 from backend.db import OperationalDB
 from backend.detector import IncidentDetector
 from backend.executor import RecoveryExecutor
+from backend.intelligence.adaption.adaptation_runner import AdaptationRunner
+from backend.intelligence.adaption.client import AdaptionClientWrapper
+from backend.intelligence.adaption.evaluation import evaluate_adaption_contribution
+from backend.intelligence.adaption.feedback_exporter import export_sanitized_feedback
+from backend.intelligence.adaption.knowledge_store import AdaptionKnowledgeStore
+from backend.intelligence.providers.adaption_interface import AdaptionProvider
 from backend.intelligence.registry import ModelRegistry
 from backend.intelligence.specialists.isolation_forest import (
     DEFAULT_IF_MODEL_PATH,
@@ -87,7 +93,19 @@ class SentinelController:
         self.registry.register_specialist(
             RandomForestRCASpecialist(model_path=DEFAULT_RF_MODEL_PATH)
         )
-        self.router = ModelRouter(registry=self.registry)
+        self.adaption_client = AdaptionClientWrapper()
+        self.adaption_store = AdaptionKnowledgeStore()
+        self.adaption_provider = AdaptionProvider(
+            client=self.adaption_client, store=self.adaption_store
+        )
+        self.adaptation_runner = AdaptationRunner(
+            client=self.adaption_client, store=self.adaption_store
+        )
+        self.router = ModelRouter(
+            registry=self.registry,
+            adaption_provider=self.adaption_provider,
+            adaption_store=self.adaption_store,
+        )
         self.detector = IncidentDetector(
             normalizer=self.normalizer,
             isolation_forest=self.registry.get_specialist("isolation_forest"),  # type: ignore[arg-type]
@@ -96,7 +114,6 @@ class SentinelController:
         # Share the exact same specialist instances with the ModelRegistry
         self.registry.register_specialist(self.detector.statistical)
         self.registry.register_specialist(self.detector.isolation_forest)
-        self.registry.register_specialist(self.detector.trend_predictor)
         self.registry.register_specialist(self.detector.dependency_rca)
 
         self.memory = HierarchicalMemory(
@@ -334,7 +351,50 @@ def create_app(
 
     @application.get("/api/models")
     async def get_models() -> dict[str, Any]:
-        return controller.registry.snapshot()
+        snap = controller.registry.snapshot()
+        snap["adaption"] = controller.adaption_provider.snapshot()
+        return snap
+
+    @application.get("/api/adaption/status")
+    async def get_adaption_status() -> dict[str, Any]:
+        return controller.adaption_provider.snapshot()
+
+    @application.post("/api/adaption/prepare", dependencies=[Depends(_require_auth)])
+    async def post_adaption_prepare(max_rows: int = Query(default=100, ge=10, le=500)) -> dict[str, Any]:
+        try:
+            prov = controller.adaptation_runner.prepare_datasets(max_rows=max_rows)
+            return {"ok": True, "provenance": prov, "status": controller.adaption_provider.snapshot()}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @application.post("/api/adaption/estimate", dependencies=[Depends(_require_auth)])
+    async def post_adaption_estimate(dataset_id: str = Query(..., min_length=1)) -> dict[str, Any]:
+        try:
+            return controller.adaption_client.estimate_job(dataset_id)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @application.post("/api/adaption/run", dependencies=[Depends(_require_auth)])
+    async def post_adaption_run(
+        approved: bool = Query(default=False),
+        max_rows: int = Query(default=100, ge=1, le=100),
+    ) -> dict[str, Any]:
+        if not approved:
+            raise HTTPException(
+                status_code=403,
+                detail="Explicit approved=true query confirmation is required for paid Adaption runs",
+            )
+        try:
+            res = controller.adaptation_runner.execute_adaptation(approved=True, max_rows=max_rows)
+            return {"ok": True, "run": res, "status": controller.adaption_provider.snapshot()}
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @application.post("/api/adaption/feedback/export", dependencies=[Depends(_require_auth)])
+    async def post_adaption_feedback_export() -> dict[str, Any]:
+        return export_sanitized_feedback(controller.db)
 
     @application.get("/api/memory")
     async def get_memory() -> dict[str, Any]:
@@ -342,17 +402,49 @@ def create_app(
 
     @application.get("/api/benchmarks")
     async def get_benchmarks() -> dict[str, Any]:
+        import json
+        from pathlib import Path
+
         rows = controller.db.list_benchmarks()
+        bench_a: dict[str, Any] = {}
+        for key, path in (
+            ("isolation_forest", Path("reports/isolation_forest_evaluation.json")),
+            ("random_forest_rca", Path("reports/random_forest_evaluation.json")),
+        ):
+            if path.exists():
+                try:
+                    bench_a[key] = json.loads(path.read_text(encoding="utf-8"))
+                except Exception:
+                    pass
+
+        bench_c: dict[str, Any] = {}
+        adapt_eval = Path("reports/adaption_evaluation.json")
+        if adapt_eval.exists():
+            try:
+                bench_c["dataset_validation"] = json.loads(adapt_eval.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+
         return {
             "rows": rows,
             "summary": summarize_benchmarks(rows) if rows else None,
+            "benchmark_a_ml": bench_a or None,
+            "benchmark_c_adaption": bench_c or None,
         }
 
     @application.post("/api/benchmarks/run", dependencies=[Depends(_require_auth)])
-    async def post_run_benchmarks(repetitions: int = Query(default=2, ge=1, le=10)) -> dict[str, Any]:
+    async def post_run_benchmarks(
+        repetitions: int = Query(default=2, ge=1, le=10),
+        use_live_gemini: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        transport = None
+        if use_live_gemini and controller.router.gemini.is_available():
+            transport = controller.router.gemini._transport
         result = await run_controlled_benchmark(
             repetitions=repetitions,
             output_csv="benchmarks/results/latest_benchmark.csv",
+            gemini_transport=transport,
+            live_gemini=use_live_gemini and controller.router.gemini.is_available(),
         )
         for row in result["rows"]:
             controller.db.insert_benchmark(row)
