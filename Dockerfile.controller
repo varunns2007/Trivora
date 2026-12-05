@@ -16,6 +16,9 @@ COPY training /app/training
 COPY infra /app/infra
 COPY contracts /app/contracts
 COPY benchmarks /app/benchmarks
+COPY data/models /app/data/models
+COPY datasets/adaption /app/datasets/adaption
+COPY reports /app/reports
 
 RUN mkdir -p /data
 

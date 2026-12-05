@@ -26,6 +26,9 @@ data/models/*
 datasets/raw/
 datasets/extracted/
 datasets/processed/
+datasets/docker_live/
+backups/
+reports/adaption_raw_download.jsonl
 
 # Node / Frontend
 frontend/node_modules/

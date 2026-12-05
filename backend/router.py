@@ -105,6 +105,7 @@ class ModelRouter:
         history: list[dict[str, Any]],
         suppressed_actions: Optional[set[str]] = None,
         benchmark_mode: str = "memory_adaptive",
+        allow_gemini: bool = True,
     ) -> tuple[Optional[Plan], RoutingDecisionMetadata]:
         """Select intelligence path and return (validated Plan or None, RoutingDecisionMetadata)."""
         started = time.perf_counter()
@@ -124,6 +125,7 @@ class ModelRouter:
                 suppressed,
                 started,
                 reason="LLM-first baseline mode: fresh generative diagnosis requested",
+                allow_gemini=allow_gemini,
             )
 
         # ------------------------------------------------------------------
@@ -276,6 +278,7 @@ class ModelRouter:
             reason=f"{extra_reason}Unfamiliar or complex failure routed to Gemini Flash RCA",
             memory_tier=tier,
             random_forest_result=rf_res,
+            allow_gemini=allow_gemini,
         )
 
     async def _invoke_gemini_or_fallback(
@@ -287,8 +290,18 @@ class ModelRouter:
         reason: str,
         memory_tier: str = "miss",
         random_forest_result: Optional[dict[str, Any]] = None,
+        allow_gemini: bool = True,
     ) -> tuple[Optional[Plan], RoutingDecisionMetadata]:
-        gemini_available = self.gemini.is_available()
+        quota_snap = (
+            self.gemini.refresh_status()
+            if hasattr(self.gemini, "refresh_status")
+            else {}
+        )
+        already_attempted = (
+            hasattr(self.gemini, "has_attempted_incident")
+            and self.gemini.has_attempted_incident(incident.id)
+        )
+        gemini_available = allow_gemini and (not already_attempted) and self.gemini.is_available()
         fallback_reason: Optional[str] = None
         val_reason = "No Gemini invocation"
 
@@ -301,7 +314,9 @@ class ModelRouter:
             incident, predicted_class=predicted_cls
         )
 
+        gemini_invoked = False
         if gemini_available:
+            gemini_invoked = True
             gemini_plan = await self.gemini.diagnose(
                 incident,
                 {
@@ -334,8 +349,22 @@ class ModelRouter:
                 self.registry.record_decision(incident.id, meta)
                 return gemini_plan, meta
             fallback_reason = self.gemini.last_error or f"Gemini plan rejected: {val_reason}"
+        elif not allow_gemini or already_attempted:
+            fallback_reason = (
+                f"Gemini call suppressed: already attempted once for unresolved incident {incident.id}"
+            )
         else:
-            fallback_reason = "GEMINI_API_KEY not configured"
+            status = quota_snap.get("status")
+            if status in {"daily_quota_exhausted", "rate_limited"}:
+                if hasattr(self.gemini, "blocked_calls_skipped"):
+                    self.gemini.blocked_calls_skipped += 1
+                    if hasattr(self.gemini, "_persist_state"):
+                        self.gemini._persist_state()
+                fallback_reason = (
+                    f"Gemini circuit breaker open ({status}): {self.gemini.info.readiness_detail}"
+                )
+            else:
+                fallback_reason = "GEMINI_API_KEY not configured"
 
         fb_plan = await self.fallback_provider.diagnose(
             incident,
@@ -351,9 +380,9 @@ class ModelRouter:
                 reason=f"Deterministic fallback activated ({fallback_reason})",
                 inference_duration_ms=dur,
                 historical_memory_used=False,
-                llm_call_avoided=not gemini_available,
-                llm_used=gemini_available,
-                tokens_used=self.gemini.last_tokens_used if gemini_available else 0,
+                llm_call_avoided=not gemini_invoked,
+                llm_used=gemini_invoked,
+                tokens_used=self.gemini.last_tokens_used if gemini_invoked else 0,
                 fallback_reason=fallback_reason,
                 memory_tier=memory_tier,
                 context_validation_reason=fb_val_reason,
@@ -368,9 +397,9 @@ class ModelRouter:
             reason=f"No safe automated plan available ({fallback_reason})",
             inference_duration_ms=dur,
             historical_memory_used=False,
-            llm_call_avoided=not gemini_available,
-            llm_used=gemini_available,
-            tokens_used=self.gemini.last_tokens_used if gemini_available else 0,
+            llm_call_avoided=not gemini_invoked,
+            llm_used=gemini_invoked,
+            tokens_used=self.gemini.last_tokens_used if gemini_invoked else 0,
             fallback_reason=fallback_reason,
             memory_tier=memory_tier,
             context_validation_reason=fb_val_reason,

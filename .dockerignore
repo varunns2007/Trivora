@@ -1,0 +1,12 @@
+.git/
+.env
+.pytest_cache/
+__pycache__/
+*.py[cod]
+datasets/raw/
+datasets/extracted/
+datasets/processed/
+data/*.db*
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/

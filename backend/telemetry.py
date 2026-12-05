@@ -131,7 +131,8 @@ class TelemetryNormalizer:
         with self._lock:
             self._latest[svc] = sample
             self._history[svc].append(sample)
-            # Only update healthy baseline when service is up, low error, and not in active incident
+            # Only update healthy baseline when service is up, low error, low latency,
+            # and (once warmed up) free from sudden resource spikes/leaks.
             if (
                 not active_incident
                 and sample.health == "up"
@@ -141,11 +142,17 @@ class TelemetryNormalizer:
                 if sample.rps is not None and sample.requests > 0:
                     self._healthy_rps[svc].append(sample.rps)
                 if sample.p95_ms is not None:
-                    self._healthy_p95[svc].append(sample.p95_ms)
+                    p95_cur = self._healthy_p95[svc]
+                    if len(p95_cur) < 10 or sample.p95_ms <= max(float(median(p95_cur)) * 3.0, 350.0):
+                        p95_cur.append(sample.p95_ms)
                 if sample.memory_mb is not None:
-                    self._healthy_mem[svc].append(sample.memory_mb)
+                    mem_cur = self._healthy_mem[svc]
+                    if len(mem_cur) < 10 or sample.memory_mb <= max(float(median(mem_cur)) * 1.4, float(median(mem_cur)) + 15.0):
+                        mem_cur.append(sample.memory_mb)
                 if sample.cpu_pct is not None:
-                    self._healthy_cpu[svc].append(sample.cpu_pct)
+                    cpu_cur = self._healthy_cpu[svc]
+                    if len(cpu_cur) < 10 or sample.cpu_pct <= max(float(median(cpu_cur)) * 2.5, float(median(cpu_cur)) + 10.0):
+                        cpu_cur.append(sample.cpu_pct)
 
         return sample
 

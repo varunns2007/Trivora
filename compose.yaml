@@ -104,7 +104,9 @@ services:
       - DB_PATH=/data/sentinel.db
       - APPROVAL_TOKEN=${APPROVAL_TOKEN:-change-me-local-dev-token}
       - DEMO_MODE=${DEMO_MODE:-true}
+      - ADAPTION_API_KEY=${ADAPTION_API_KEY:-}
       - ADAPTION_ENABLED=${ADAPTION_ENABLED:-false}
+      - ADAPTION_MAX_ROWS=${ADAPTION_MAX_ROWS:-100}
       - INFRA_MODE=docker
       - GATEWAY_URL=http://gateway:8000
       - ORDERS_URL=http://orders:8000

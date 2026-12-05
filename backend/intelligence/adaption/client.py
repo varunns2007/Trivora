@@ -10,14 +10,14 @@ from typing import Any, Optional
 
 DOMAIN_OBJECTIVE = (
     "Adapt the supplied cloud infrastructure incident dataset for SentinelLoop, a memory-adaptive "
-    "autonomous cloud operations platform. Preserve observed telemetry, source labels, service "
-    "identities and ground-truth root causes. Improve diagnostic consistency and evidence-grounded "
-    "reasoning for CPU stress, memory pressure, disk stress, network delay, packet loss and other "
-    "supported failure categories. Include ambiguous symptoms, incompatible historical knowledge, "
-    "insufficient evidence, unsuccessful recovery attempts and safety-sensitive recovery "
-    "recommendations. Do not alter numerical measurements. Do not fabricate verified recovery "
-    "outcomes. Do not assume identical symptoms imply identical causes. Clearly distinguish observed "
-    "records, reviewed runbook examples and generated scenarios. Produce consistent machine-readable "
+    "autonomous cloud operations platform. Preserve observed telemetry, provenance/source labels, "
+    "service identities, original fault labels, and ground-truth root causes. Always keep verified_recovery=false. "
+    "Provide concise, evidence-grounded diagnostic explanations for CPU overload, memory pressure, "
+    "disk stress, network delay, packet loss, socket failure and ambiguous incidents. Include "
+    "incompatible historical knowledge, insufficient evidence, unsuccessful recovery attempts and "
+    "safety-sensitive recovery recommendations. Do not alter numerical measurements. Do not fabricate "
+    "verified recovery outcomes or unrestricted reasoning traces. Clearly distinguish observed records, "
+    "reviewed runbook examples and generated scenarios. Produce consistent machine-readable "
     "diagnostic knowledge suitable for Gemini contextual reasoning and SentinelLoop evaluation."
 )
 
@@ -103,6 +103,28 @@ class AdaptionClientWrapper:
 
         return {"dataset_id": dataset_id, "row_count": row_count}
 
+    @staticmethod
+    def _adapt_callable(client: Any) -> Any:
+        """Prefer canonical `client.datasets.adapt`, falling back to legacy `run` mocks."""
+        return getattr(client.datasets, "adapt", None) or client.datasets.run
+
+    def _resolve_capped_rows(
+        self,
+        client: Any,
+        dataset_id: str,
+        max_rows: Optional[int],
+    ) -> int:
+        """Clamp requested max_rows to ADAPTION_MAX_ROWS and dataset row_count."""
+        capped_rows = min(int(max_rows or self.max_rows), self.max_rows)
+        try:
+            status = client.datasets.get_status(dataset_id)
+            row_count = getattr(status, "row_count", None)
+            if isinstance(row_count, int) and row_count > 0:
+                capped_rows = min(capped_rows, row_count)
+        except Exception:
+            pass
+        return capped_rows
+
     def estimate_job(
         self,
         dataset_id: str,
@@ -111,16 +133,21 @@ class AdaptionClientWrapper:
         training_type: str = "instruction_dataset",
     ) -> dict[str, Any]:
         client = self._client()
-        capped_rows = min(int(max_rows or self.max_rows), self.max_rows)
-        est = client.datasets.run(
+        capped_rows = self._resolve_capped_rows(client, dataset_id, max_rows)
+        adapt_fn = self._adapt_callable(client)
+        est = adapt_fn(
             dataset_id,
             column_mapping={"prompt": "prompt", "completion": "completion", "context": ["context"]},
             recipe_specification={
                 "recipes": {
                     "deduplication": True,
                     "prompt_rephrase": True,
-                    "reasoning_traces": True,
+                    "reasoning_traces": False,
                 }
+            },
+            brand_controls={
+                "length": "concise",
+                "blueprint": DOMAIN_OBJECTIVE,
             },
             job_specification={"max_rows": capped_rows},
             training_type=training_type,  # type: ignore[arg-type]
@@ -131,6 +158,10 @@ class AdaptionClientWrapper:
             "max_rows": capped_rows,
             "estimated_minutes": getattr(est, "estimated_minutes", None),
             "estimated_credits": getattr(est, "estimated_credits_consumed", None),
+            "multimodal_pricing_applied": getattr(est, "multimodal_pricing_applied", False),
+            "credit_multiplier": getattr(est, "credit_multiplier", None),
+            "estimate": getattr(est, "estimate", True),
+            "run_id": getattr(est, "run_id", None),
             "status": "estimated",
         }
 
@@ -149,16 +180,21 @@ class AdaptionClientWrapper:
                 "Explicit operator approval is required before launching a credit-consuming Adaption run"
             )
         client = self._client()
-        capped_rows = min(int(max_rows or self.max_rows), self.max_rows)
-        job = client.datasets.run(
+        capped_rows = self._resolve_capped_rows(client, dataset_id, max_rows)
+        adapt_fn = self._adapt_callable(client)
+        job = adapt_fn(
             dataset_id,
             column_mapping={"prompt": "prompt", "completion": "completion", "context": ["context"]},
             recipe_specification={
                 "recipes": {
                     "deduplication": True,
                     "prompt_rephrase": True,
-                    "reasoning_traces": True,
+                    "reasoning_traces": False,
                 }
+            },
+            brand_controls={
+                "length": "concise",
+                "blueprint": DOMAIN_OBJECTIVE,
             },
             job_specification={
                 "max_rows": capped_rows,

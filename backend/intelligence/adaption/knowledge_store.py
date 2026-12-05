@@ -47,11 +47,27 @@ class AdaptionKnowledgeStore:
         else:
             self.origin = "none"
 
+        write_report = (
+            self.eval_report_json
+            if (raw and not self.eval_report_json.exists())
+            else None
+        )
         approved, rejected, _ = KnowledgeValidator.validate_jsonl(
-            raw, report_path=self.eval_report_json if raw else None
+            raw,
+            report_path=write_report,
+            source_csv=self.fallback_csv if self.origin == "adaption_cloud" else None,
         )
         self.records = approved
-        self.rejected_count = len(rejected)
+        if rejected:
+            self.rejected_count = len(rejected)
+        elif self.metadata_json.exists():
+            try:
+                m = json.loads(self.metadata_json.read_text(encoding="utf-8"))
+                self.rejected_count = int(m.get("rejected_records", 0) or 0)
+            except Exception:
+                self.rejected_count = 0
+        else:
+            self.rejected_count = 0
         return len(self.records)
 
     def retrieve(
@@ -61,7 +77,7 @@ class AdaptionKnowledgeStore:
         predicted_class: Optional[str] = None,
         limit: int = 3,
     ) -> list[dict[str, Any]]:
-        """Retrieve relevant reviewed diagnostic examples using deterministic keyword/label scoring."""
+        """Retrieve relevant reviewed diagnostic examples using symptom, fault-class, and signature scoring."""
         if not self.records:
             return []
 
@@ -70,13 +86,36 @@ class AdaptionKnowledgeStore:
             incident.symptom.lower(),
             *(s.lower() for s in incident.context.log_signatures),
         }
+        symptom_hints: dict[str, tuple[str, ...]] = {
+            "latency_spike": ("network_delay", "packet_loss", "cpu_overload", "latency"),
+            "error_spike": ("socket_failure", "network_delay", "packet_loss", "error"),
+            "multivariate_anomaly": ("cpu_overload", "memory_pressure", "network_delay", "disk_stress"),
+            "service_down": ("socket_failure", "memory_pressure"),
+        }
+        tokens.update(symptom_hints.get(incident.symptom, ()))
+        extra = incident.context.model_extra or {}
+        wfeats = extra.get("window_features") if isinstance(extra.get("window_features"), dict) else {}
+        if float(wfeats.get("cpu_ratio") or 1.0) >= 2.0:
+            tokens.add("cpu_overload")
+        if float(wfeats.get("mem_ratio") or 1.0) >= 1.5:
+            tokens.add("memory_pressure")
+        if float(wfeats.get("latency_ratio") or 1.0) >= 2.0:
+            tokens.add("network_delay")
         if predicted_class:
             tokens.add(predicted_class.lower())
 
         scored: list[tuple[int, dict[str, Any]]] = []
         for rec in self.records:
-            text = f"{rec.get('prompt','')} {rec.get('fault_category','')} {rec.get('root_service','')}".lower()
-            score = sum(2 if tok == str(rec.get("fault_category", "")).lower() else 1 for tok in tokens if tok in text)
+            text = (
+                f"{rec.get('prompt','')} {rec.get('enhanced_prompt','')} "
+                f"{rec.get('enhanced_completion','')} {rec.get('fault_category','')} "
+                f"{rec.get('root_service','')}"
+            ).lower()
+            score = sum(
+                3 if tok == str(rec.get("fault_category", "")).lower() else 1
+                for tok in tokens
+                if tok in text
+            )
             if score > 0:
                 scored.append((score, rec))
 

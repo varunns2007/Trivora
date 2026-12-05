@@ -161,12 +161,18 @@ class RecoveryWorkflow:
                 )
 
             history = self.db.list_knowledge(service=incident.root_service)
+            already_called_gemini = (
+                is_pivot
+                or self.db.has_gemini_called_for_incident(incident.id)
+                or self.router.gemini.has_attempted_incident(incident.id)
+            )
             plan, routing = await self.router.route(
                 incident,
                 lookup,
                 history,
                 suppressed_actions=suppressed,
                 benchmark_mode=self.benchmark_mode,
+                allow_gemini=not already_called_gemini,
             )
 
             if routing.llm_used:

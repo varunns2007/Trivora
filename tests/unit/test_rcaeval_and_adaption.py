@@ -94,6 +94,65 @@ def test_knowledge_validator_rejects_unsafe_and_fabricated_records() -> None:
     assert summary["acceptance_rate"] == 0.25
 
 
+def test_knowledge_validator_rejects_source_contradictions(tmp_path) -> None:
+    import csv
+
+    src_csv = tmp_path / "src.csv"
+    with src_csv.open("w", encoding="utf-8", newline="") as fh:
+        w = csv.DictWriter(
+            fh,
+            fieldnames=[
+                "record_id",
+                "record_origin",
+                "run_id",
+                "root_service",
+                "fault_category",
+                "cpu_ratio",
+                "mem_ratio",
+                "latency_ratio",
+                "rps_ratio",
+            ],
+        )
+        w.writeheader()
+        w.writerow(
+            {
+                "record_id": "ir_0001",
+                "record_origin": "observed_rcaeval_train",
+                "run_id": "RE1-OB/checkoutservice_disk/1",
+                "root_service": "checkoutservice",
+                "fault_category": "disk_stress",
+                "cpu_ratio": "1.2",
+                "mem_ratio": "1.1",
+                "latency_ratio": "4.5",
+                "rps_ratio": "0.9",
+            }
+        )
+
+    contradictory = {
+        "record_id": "ir_0001",
+        "record_origin": "observed_rcaeval_train",
+        "run_id": "RE1-OB/checkoutservice_disk/1",
+        "root_service": "checkoutservice",
+        "fault_category": "disk_stress",
+        "cpu_ratio": 1.2,
+        "mem_ratio": 1.1,
+        "latency_ratio": 4.5,
+        "rps_ratio": 0.9,
+        "prompt": "Diagnose checkoutservice",
+        "enhanced_prompt": "Analyze checkoutservice metrics",
+        "completion": json.dumps({"fault_category": "disk_stress", "recommended_runbook_action": "restart", "verified_recovery": False}),
+        "enhanced_completion": json.dumps({"service": "checkoutservice", "fault_label": "cpu_overload", "verified_recovery": False}),
+    }
+    valid = {
+        **contradictory,
+        "enhanced_completion": json.dumps({"service": "checkoutservice", "fault_label": "disk_stress", "verified_recovery": False}),
+    }
+    approved, rejected, _ = KnowledgeValidator.validate_jsonl([contradictory, valid], source_csv=src_csv)
+    assert len(approved) == 1
+    assert len(rejected) == 1
+    assert "Contradicted fault label" in rejected[0]["reason"]
+
+
 def test_adaption_client_requires_approval_and_handles_mock_sdk(tmp_path) -> None:
     class _FakeDatasets:
         def list(self, limit=1):
@@ -105,10 +164,20 @@ def test_adaption_client_requires_approval_and_handles_mock_sdk(tmp_path) -> Non
         def get_status(self, dataset_id):
             return SimpleNamespace(row_count=10)
 
-        def run(self, dataset_id, **kwargs):
+        def adapt(self, dataset_id, **kwargs):
+            self.last_adapt_kwargs = kwargs
             if kwargs.get("estimate"):
-                return SimpleNamespace(estimated_minutes=1, estimated_credits_consumed=2.5)
+                return SimpleNamespace(
+                    estimated_minutes=1,
+                    estimated_credits_consumed=2.5,
+                    multimodal_pricing_applied=False,
+                    credit_multiplier=None,
+                    estimate=True,
+                    run_id=None,
+                )
             return SimpleNamespace(job_id="job-1", estimated_credits_consumed=2.5)
+
+        run = adapt
 
         def wait_for_completion(self, dataset_id, timeout=60):
             return SimpleNamespace(status="completed")

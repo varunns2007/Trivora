@@ -1,0 +1,19 @@
+﻿{
+  "dataset_id": "6c4ca813-606c-48dc-a0f7-c6bf1721b527",
+  "dataset_name": "sentinelloop-incident-reasoning",
+  "uploaded_row_count": 96,
+  "estimate_response": {
+    "dataset_id": "6c4ca813-606c-48dc-a0f7-c6bf1721b527",
+    "max_rows": 96,
+    "estimated_minutes": 12.0,
+    "estimated_credits": 1.0,
+    "multimodal_pricing_applied": false,
+    "credit_multiplier": null,
+    "estimate": true,
+    "run_id": null,
+    "status": "estimated"
+  },
+  "dataset_status_after_estimate": "awaiting_input",
+  "dataset_run_id_after_estimate": null,
+  "credits_consumed_after_estimate": null
+}

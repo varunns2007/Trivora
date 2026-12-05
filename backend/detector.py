@@ -101,10 +101,24 @@ class IncidentDetector:
                     baseline=base_obj,
                 )
                 iso_by_service[sample.service] = iso_res
+                cpu_spike = (sample.cpu_pct or 0.0) > max(
+                    (base_obj.cpu_median or 0.0) * 3.0, 25.0
+                )
+                mem_spike = base_obj.mem_median_mb is not None and (
+                    sample.memory_mb or 0.0
+                ) > max(base_obj.mem_median_mb * 1.4, base_obj.mem_median_mb + 30.0)
+                service_degraded = (
+                    (sample.error_rate or 0.0) > 0.05
+                    or (sample.p95_ms or 0.0) > 300.0
+                    or cpu_spike
+                    or mem_spike
+                )
                 if (
                     sample.service not in anomalies
                     and iso_res.get("anomalous")
-                    and ((sample.error_rate or 0.0) > 0.05 or (sample.p95_ms or 0.0) > 300.0)
+                    and base_obj.is_ready()
+                    and len(hist) >= 6
+                    and service_degraded
                 ):
                     anomalies[sample.service] = {
                         "service": sample.service,

@@ -33,6 +33,9 @@ class ModelRegistry:
         entry = self._providers.get(provider_id)
         if entry is not None:
             provider, info = entry
+            refresh = getattr(provider, "refresh_status", None)
+            if callable(refresh):
+                refresh()
             info.available = provider.is_available()
         return entry
 
@@ -49,6 +52,9 @@ class ModelRegistry:
         for spec in self._specialists.values():
             models.append(spec.info.to_dict())
         for provider, info in self._providers.values():
+            refresh = getattr(provider, "refresh_status", None)
+            if callable(refresh):
+                refresh()
             info.available = provider.is_available()
             models.append(info.to_dict())
         return {

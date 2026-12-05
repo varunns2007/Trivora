@@ -152,13 +152,17 @@ export function SettingsPage({ settings, onRefresh }: Props) {
         <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-xs">
           <ConfigItem label="Infra Mode" value={settings?.infra_mode || "—"} />
           <ConfigItem
-            label="Gemini Configured"
+            label="Gemini Status"
             value={
               !settings
                 ? "Unknown (Controller offline)"
                 : settings.gemini_configured
-                ? `Yes (${settings.gemini_model})`
-                : "No (Fallback active)"
+                ? `Available (${settings.gemini_model})`
+                : settings.gemini_status === "daily_quota_exhausted"
+                ? `Suspended (daily quota exhausted)`
+                : settings.gemini_status === "rate_limited"
+                ? `Rate limited (${settings.gemini_quota?.retry_after_seconds ?? "?"}s)`
+                : "Unavailable (Fallback active)"
             }
           />
           <ConfigItem

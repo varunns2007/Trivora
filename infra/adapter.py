@@ -35,6 +35,71 @@ CONTAINER_NAME_MAP: dict[str, str] = {
 }
 
 
+def recreate_service_container(
+    client: Any,
+    service: str,
+    target_image: str,
+    target_version: str,
+) -> Any:
+    """Recreate an owned service container from target_image preserving network aliases, env, labels, and ports."""
+    container_name = CONTAINER_NAME_MAP[service]
+    client.images.get(target_image)
+    container = client.containers.get(container_name)
+    attrs = container.attrs
+    host_cfg = attrs.get("HostConfig", {})
+    cfg = attrs.get("Config", {})
+    net_settings = attrs.get("NetworkSettings", {}).get("Networks", {})
+
+    env_list = list(cfg.get("Env") or [])
+    new_env = [e for e in env_list if not e.startswith("VERSION=")]
+    new_env.append(f"VERSION={target_version}")
+    labels = dict(cfg.get("Labels") or {})
+    port_bindings = host_cfg.get("PortBindings") or {}
+
+    ports_arg: dict[str, Any] = {}
+    for container_port, bindings in port_bindings.items():
+        if bindings:
+            first = bindings[0]
+            host_ip = first.get("HostIp") or "127.0.0.1"
+            host_port = first.get("HostPort")
+            ports_arg[container_port] = (host_ip, int(host_port))
+
+    primary_net = next(iter(net_settings.keys()), None)
+    existing_aliases = list((net_settings.get(primary_net, {}) or {}).get("Aliases") or []) if primary_net else []
+    aliases = list(dict.fromkeys([service, *existing_aliases]))
+
+    container.stop(timeout=5)
+    container.remove()
+
+    if primary_net and primary_net != "bridge":
+        created = client.containers.create(
+            image=target_image,
+            name=container_name,
+            detach=True,
+            environment=new_env,
+            labels=labels,
+            ports=ports_arg or None,
+        )
+        # Disconnect default bridge and connect to Compose network with service DNS alias
+        try:
+            client.networks.get("bridge").disconnect(created)
+        except Exception:
+            pass
+        client.networks.get(primary_net).connect(created, aliases=aliases)
+        created.start()
+        return created
+
+    return client.containers.run(
+        image=target_image,
+        name=container_name,
+        detach=True,
+        environment=new_env,
+        labels=labels,
+        ports=ports_arg or None,
+        network=primary_net,
+    )
+
+
 @dataclass
 class _CachedServiceMeta:
     version: str = "v1"
@@ -308,39 +373,8 @@ class InfraAdapter:
             if action_type == ActionType.ROLLBACK.value:
                 assert target_version is not None
                 target_image = ALLOWED_IMAGE_TAGS[service][target_version]
-                # Ensure image exists locally
-                client.images.get(target_image)
-                attrs = container.attrs
-                host_cfg = attrs.get("HostConfig", {})
-                cfg = attrs.get("Config", {})
-                net_settings = attrs.get("NetworkSettings", {}).get("Networks", {})
-
-                env_list = list(cfg.get("Env") or [])
-                new_env = [e for e in env_list if not e.startswith("VERSION=")]
-                new_env.append(f"VERSION={target_version}")
-                labels = dict(cfg.get("Labels") or {})
-                port_bindings = host_cfg.get("PortBindings") or {}
-
-                ports_arg: dict[str, Any] = {}
-                for container_port, bindings in port_bindings.items():
-                    if bindings:
-                        first = bindings[0]
-                        host_ip = first.get("HostIp") or "127.0.0.1"
-                        host_port = first.get("HostPort")
-                        ports_arg[container_port] = (host_ip, int(host_port))
-
-                primary_net = next(iter(net_settings.keys()), None)
-
-                container.stop(timeout=5)
-                container.remove()
-                created = client.containers.run(
-                    image=target_image,
-                    name=container_name,
-                    detach=True,
-                    environment=new_env,
-                    labels=labels,
-                    ports=ports_arg or None,
-                    network=primary_net,
+                created = recreate_service_container(
+                    client, service, target_image, target_version
                 )
                 return {
                     "ok": True,

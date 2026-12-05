@@ -152,6 +152,12 @@ class OperationalDB:
                     unsafe_rejected INTEGER NOT NULL DEFAULT 0,
                     policy TEXT NOT NULL DEFAULT 'mvp'
                 );
+
+                CREATE TABLE IF NOT EXISTS provider_state (
+                    provider_id TEXT PRIMARY KEY,
+                    state_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
             for k in ("l1_hits", "l1_misses", "l2_hits", "l2_misses", "llm_calls", "llm_calls_avoided"):
@@ -332,6 +338,72 @@ class OperationalDB:
                 "SELECT DISTINCT root_service FROM incidents WHERE state NOT IN ('RESOLVED', 'ESCALATED')"
             ).fetchall()
         return {r["root_service"] for r in rows}
+
+    def has_recent_escalated_fingerprint(
+        self, fingerprint: str, cooldown_seconds: float = 60.0
+    ) -> bool:
+        """Return True if this identical incident fingerprint escalated within cooldown_seconds."""
+        if cooldown_seconds <= 0:
+            return False
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT updated_at FROM incidents WHERE fingerprint = ? AND state = 'ESCALATED' ORDER BY updated_at DESC LIMIT 1",
+                (fingerprint,),
+            ).fetchone()
+        if not row or not row["updated_at"]:
+            return False
+        from datetime import datetime, timezone
+
+        try:
+            ts = datetime.fromisoformat(str(row["updated_at"]).replace("Z", "+00:00"))
+            return (datetime.now(timezone.utc) - ts).total_seconds() < cooldown_seconds
+        except Exception:
+            return False
+
+    def has_gemini_called_for_incident(self, incident_id: str) -> bool:
+        """Return True if Gemini already executed during diagnosis for this incident."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT detail_json FROM events WHERE incident_id = ? AND type = 'intelligence_routed'",
+                (incident_id,),
+            ).fetchall()
+        for row in rows:
+            try:
+                detail = json.loads(row["detail_json"])
+                if detail.get("llm_used") is True:
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def save_provider_state(self, provider_id: str, state: dict[str, Any]) -> None:
+        now = utc_now_iso()
+        payload = json.dumps(state, default=str)
+        with self.transaction() as cur:
+            cur.execute(
+                """
+                INSERT INTO provider_state(provider_id, state_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(provider_id) DO UPDATE SET
+                    state_json = excluded.state_json,
+                    updated_at = excluded.updated_at
+                """,
+                (provider_id, payload, now),
+            )
+
+    def load_provider_state(self, provider_id: str) -> Optional[dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT state_json FROM provider_state WHERE provider_id = ?",
+                (provider_id,),
+            ).fetchone()
+        if not row:
+            return None
+        try:
+            data = json.loads(row["state_json"])
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
 
     def create_attempt(self, attempt: AttemptRecord) -> None:
         with self.transaction() as cur:

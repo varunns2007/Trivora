@@ -1,0 +1,236 @@
+[
+  {
+    "record_id": "ir_0087",
+    "fault_category": "socket_failure",
+    "root_service": "recommendationservice",
+    "reason": "Unsupported downgrade from 'socket_failure' to 'Ambiguous Incident / Insufficient Evidence'"
+  },
+  {
+    "record_id": "ir_0030",
+    "fault_category": "disk_stress",
+    "root_service": "checkoutservice",
+    "reason": "Contradicted fault label (cpu_overload != disk_stress)"
+  },
+  {
+    "record_id": "ir_0047",
+    "fault_category": "memory_pressure",
+    "root_service": "productcatalogservice",
+    "reason": "Enhanced completion omitted ground truth 'memory_pressure'"
+  },
+  {
+    "record_id": "ir_0021",
+    "fault_category": "disk_stress",
+    "root_service": "emailservice",
+    "reason": "Contradicted fault label (cpu_overload != disk_stress)"
+  },
+  {
+    "record_id": "ir_0018",
+    "fault_category": "disk_stress",
+    "root_service": "currencyservice",
+    "reason": "Enhanced completion omitted ground truth 'disk_stress'"
+  },
+  {
+    "record_id": "ir_0044",
+    "fault_category": "memory_pressure",
+    "root_service": "emailservice",
+    "reason": "Contradicted fault label (cpu_overload != memory_pressure)"
+  },
+  {
+    "record_id": "ir_0017",
+    "fault_category": "disk_stress",
+    "root_service": "adservice",
+    "reason": "Contradicted fault label (cpu_overload != disk_stress)"
+  },
+  {
+    "record_id": "ir_0008",
+    "fault_category": "cpu_overload",
+    "root_service": "currencyservice",
+    "reason": "Contradicted ground truth 'cpu_overload' as '\"cpu_overload\": \"Ruled out'"
+  },
+  {
+    "record_id": "ir_0045",
+    "fault_category": "memory_pressure",
+    "root_service": "checkoutservice",
+    "reason": "Enhanced completion omitted ground truth 'memory_pressure'"
+  },
+  {
+    "record_id": "ir_0095",
+    "fault_category": "socket_failure",
+    "root_service": "emailservice",
+    "reason": "Enhanced completion omitted ground truth 'socket_failure'"
+  },
+  {
+    "record_id": "ir_0067",
+    "fault_category": "packet_loss",
+    "root_service": "emailservice",
+    "reason": "Unsupported downgrade from 'packet_loss' to 'Ambiguous Incident'"
+  },
+  {
+    "record_id": "ir_0074",
+    "fault_category": "packet_loss",
+    "root_service": "checkoutservice",
+    "reason": "Contradicted ground truth 'packet_loss' as '\"packet_loss\": \"Insufficient evidence'"
+  },
+  {
+    "record_id": "ir_0068",
+    "fault_category": "packet_loss",
+    "root_service": "productcatalogservice",
+    "reason": "Unsupported downgrade from 'packet_loss' to 'ambiguous_incident'"
+  },
+  {
+    "record_id": "ir_0075",
+    "fault_category": "packet_loss",
+    "root_service": "productcatalogservice",
+    "reason": "Contradicted fault label (network_delay != packet_loss)"
+  },
+  {
+    "record_id": "ir_0026",
+    "fault_category": "disk_stress",
+    "root_service": "cartservice",
+    "reason": "Contradicted fault label (cpu_overload != disk_stress)"
+  },
+  {
+    "record_id": "ir_0083",
+    "fault_category": "socket_failure",
+    "root_service": "checkoutservice",
+    "reason": "Enhanced completion omitted ground truth 'socket_failure'"
+  },
+  {
+    "record_id": "ir_0019",
+    "fault_category": "disk_stress",
+    "root_service": "emailservice",
+    "reason": "Enhanced completion omitted ground truth 'disk_stress'"
+  },
+  {
+    "record_id": "ir_0029",
+    "fault_category": "disk_stress",
+    "root_service": "currencyservice",
+    "reason": "Enhanced completion omitted ground truth 'disk_stress'"
+  },
+  {
+    "record_id": "ir_0022",
+    "fault_category": "disk_stress",
+    "root_service": "adservice",
+    "reason": "Enhanced completion omitted ground truth 'disk_stress'"
+  },
+  {
+    "record_id": "ir_0031",
+    "fault_category": "disk_stress",
+    "root_service": "currencyservice",
+    "reason": "Enhanced completion omitted ground truth 'disk_stress'"
+  },
+  {
+    "record_id": "ir_0084",
+    "fault_category": "socket_failure",
+    "root_service": "currencyservice",
+    "reason": "Contradicted fault label (network_delay != socket_failure)"
+  },
+  {
+    "record_id": "ir_0086",
+    "fault_category": "socket_failure",
+    "root_service": "productcatalogservice",
+    "reason": "Unsupported downgrade from 'socket_failure' to 'ambiguous_incident'"
+  },
+  {
+    "record_id": "ir_0023",
+    "fault_category": "disk_stress",
+    "root_service": "cartservice",
+    "reason": "Enhanced completion omitted ground truth 'disk_stress'"
+  },
+  {
+    "record_id": "ir_0085",
+    "fault_category": "socket_failure",
+    "root_service": "checkoutservice",
+    "reason": "Enhanced completion omitted ground truth 'socket_failure'"
+  },
+  {
+    "record_id": "ir_0061",
+    "fault_category": "network_delay",
+    "root_service": "cartservice",
+    "reason": "Enhanced completion omitted ground truth 'network_delay'"
+  },
+  {
+    "record_id": "ir_0046",
+    "fault_category": "memory_pressure",
+    "root_service": "productcatalogservice",
+    "reason": "Enhanced completion omitted ground truth 'memory_pressure'"
+  },
+  {
+    "record_id": "ir_0093",
+    "fault_category": "socket_failure",
+    "root_service": "productcatalogservice",
+    "reason": "Enhanced completion omitted ground truth 'socket_failure'"
+  },
+  {
+    "record_id": "ir_0025",
+    "fault_category": "disk_stress",
+    "root_service": "currencyservice",
+    "reason": "Contradicted fault label (network_delay != disk_stress)"
+  },
+  {
+    "record_id": "ir_0027",
+    "fault_category": "disk_stress",
+    "root_service": "currencyservice",
+    "reason": "Contradicted fault label (memory_pressure != disk_stress)"
+  },
+  {
+    "record_id": "ir_0091",
+    "fault_category": "socket_failure",
+    "root_service": "recommendationservice",
+    "reason": "Enhanced completion omitted ground truth 'socket_failure'"
+  },
+  {
+    "record_id": "ir_0080",
+    "fault_category": "socket_failure",
+    "root_service": "checkoutservice",
+    "reason": "Enhanced completion omitted ground truth 'socket_failure'"
+  },
+  {
+    "record_id": "ir_0072",
+    "fault_category": "packet_loss",
+    "root_service": "emailservice",
+    "reason": "Contradicted fault label (network_delay != packet_loss)"
+  },
+  {
+    "record_id": "ir_0064",
+    "fault_category": "packet_loss",
+    "root_service": "productcatalogservice",
+    "reason": "Contradicted fault label (network_delay != packet_loss)"
+  },
+  {
+    "record_id": "ir_0076",
+    "fault_category": "packet_loss",
+    "root_service": "productcatalogservice",
+    "reason": "Enhanced completion omitted ground truth 'packet_loss'"
+  },
+  {
+    "record_id": "ir_0024",
+    "fault_category": "disk_stress",
+    "root_service": "currencyservice",
+    "reason": "Enhanced completion omitted ground truth 'disk_stress'"
+  },
+  {
+    "record_id": "ir_0020",
+    "fault_category": "disk_stress",
+    "root_service": "cartservice",
+    "reason": "Contradicted fault label (cpu_overload != disk_stress)"
+  },
+  {
+    "record_id": "ir_0073",
+    "fault_category": "packet_loss",
+    "root_service": "productcatalogservice",
+    "reason": "Contradicted fault label (memory_pressure != packet_loss)"
+  },
+  {
+    "record_id": "ir_0042",
+    "fault_category": "memory_pressure",
+    "root_service": "adservice",
+    "reason": "Contradicted fault label (cpu_overload != memory_pressure)"
+  },
+  {
+    "record_id": "ir_0016",
+    "fault_category": "disk_stress",
+    "root_service": "checkoutservice",
+    "reason": "Enhanced completion omitted ground truth 'disk_stress'"
+  }
+]

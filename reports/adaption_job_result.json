@@ -1,0 +1,169 @@
+{
+  "dataset_id": "6c4ca813-606c-48dc-a0f7-c6bf1721b527",
+  "idempotency_key": "sentinelloop-96row-adapt-v1-64f7928e-58fb-4e7e-b0af-9037c9b66bc2",
+  "duration_seconds": 586.82,
+  "adapt_response": {
+    "run_id": "dataset-fa78fd08-232b-431f-b8ce-c9819763fc9d-1796504275511",
+    "dataset_id": "fa78fd08-232b-431f-b8ce-c9819763fc9d",
+    "estimated_minutes": 12.0,
+    "estimated_credits_consumed": 1.0,
+    "estimate": false,
+    "multimodal_pricing_applied": false,
+    "credit_multiplier": null,
+    "estimatedMinutes": 12,
+    "estimatedCreditsConsumed": 1,
+    "blueprint": "Adapt the supplied cloud infrastructure incident dataset for SentinelLoop, a memory-adaptive autonomous cloud operations platform. Preserve observed telemetry, provenance/source labels, service identities, original fault labels, and ground-truth root causes. Always keep verified_recovery=false. Provide concise, evidence-grounded diagnostic explanations for CPU overload, memory pressure, disk stress, network delay, packet loss, socket failure and ambiguous incidents. Include incompatible historical knowledge, insufficient evidence, unsuccessful recovery attempts and safety-sensitive recovery recommendations. Do not alter numerical measurements. Do not fabricate verified recovery outcomes or unrestricted reasoning traces. Clearly distinguish observed records, reviewed runbook examples and generated scenarios. Produce consistent machine-readable diagnostic knowledge suitable for Gemini contextual reasoning and SentinelLoop evaluation.",
+    "multimodalPricingApplied": false
+  },
+  "final_dataset": {
+    "dataset_id": "6c4ca813-606c-48dc-a0f7-c6bf1721b527",
+    "kind": "uploaded",
+    "source_dataset_id": null,
+    "name": "microservice_fault_diagnosis",
+    "status": "succeeded",
+    "created_at": "2026-12-05 20:45:26.872000+00:00",
+    "created_by_user_id": "d945220c-3c8e-4f7d-b94d-ee0c5150de6a",
+    "updated_at": "2026-12-05 21:07:30.489000+00:00",
+    "row_count": 96,
+    "configured_column_mapping": {
+      "prompt": "prompt",
+      "completion": "completion",
+      "chat": null,
+      "context": [
+        "context"
+      ],
+      "image": null
+    },
+    "evaluation_summary": {
+      "grade_before": "C",
+      "grade_after": "A",
+      "score_before": 6.0,
+      "score_after": 9.2,
+      "improvement_percent": 53.3
+    },
+    "run_id": "dataset-fa78fd08-232b-431f-b8ce-c9819763fc9d-1796504275511",
+    "progress": {
+      "percent": null,
+      "processed_rows": 96,
+      "total_rows": 96
+    },
+    "error_data": null,
+    "image_column_formats": null
+  },
+  "final_status": {
+    "dataset_id": "6c4ca813-606c-48dc-a0f7-c6bf1721b527",
+    "status": "succeeded",
+    "row_count": 96,
+    "progress": {
+      "percent": 100,
+      "processed_rows": 96,
+      "total_rows": 96
+    },
+    "error_data": null
+  },
+  "evaluation": {
+    "dataset_id": "6c4ca813-606c-48dc-a0f7-c6bf1721b527",
+    "status": "succeeded",
+    "quality": {
+      "grade_before": "C",
+      "grade_after": "A",
+      "score_before": 6.0,
+      "score_after": 9.2,
+      "percentile_after": 33.0,
+      "improvement_percent": 53.3
+    },
+    "raw_results": {
+      "gains": {
+        "overall_percentage_gain": 53.91,
+        "message_quality_absolute_gain": -0.17,
+        "message_quality_percentage_gain": -2,
+        "completion_quality_absolute_gain": 6.58,
+        "completion_quality_percentage_gain": 194.7
+      },
+      "columns": {
+        "enhanced_prompt": "rephrased_prompt",
+        "original_prompt": "original_prompt",
+        "enhanced_completion": "final_completion",
+        "original_completion": "original_completion"
+      },
+      "metrics": {
+        "timings": {
+          "data_loading": 0.4169313907623291,
+          "enhanced_quality": 2.455000877380371,
+          "original_quality": 2.368615865707397
+        },
+        "timestamp": "2026-12-05T21:06:50.019210+00:00",
+        "row_counts": {
+          "input": 96
+        },
+        "eval_status": "completed",
+        "config_source": "s3://proteus-prod-datasets/output/dataset-fa78fd08-232b-431f-b8ce-c9819763fc9d-1796504275511.lance",
+        "reference_lance_path": "s3://proteus-prod-datasets/reference-datasets/numi_dataset_diagnosis.lance",
+        "quality_percentile_after": {
+          "quality_grade": "A",
+          "quality_score": 9.2,
+          "percentile_score": 33,
+          "message_quality_percentile": 28.9,
+          "dataset_avg_message_quality": 8.34,
+          "completion_quality_percentile": 37,
+          "dataset_avg_completion_quality": 9.96,
+          "reference_mean_message_quality": 8.36,
+          "reference_mean_completion_quality": 9.38
+        },
+        "quality_percentile_before": {
+          "quality_grade": "C",
+          "quality_score": 5.9,
+          "percentile_score": 15.3,
+          "message_quality_percentile": 28.9,
+          "dataset_avg_message_quality": 8.51,
+          "completion_quality_percentile": 1.6,
+          "dataset_avg_completion_quality": 3.38,
+          "reference_mean_message_quality": 8.36,
+          "reference_mean_completion_quality": 9.38
+        }
+      },
+      "summary": {
+        "message_quality": {
+          "after": 8.34,
+          "before": 8.51,
+          "gains_percentage": -2,
+          "percentile_after": 28.9,
+          "percentile_before": 28.9
+        },
+        "completion_quality": {
+          "after": 9.96,
+          "before": 3.38,
+          "gains_percentage": 194.7,
+          "percentile_after": 37,
+          "percentile_before": 1.6
+        }
+      },
+      "input_path": "s3://proteus-prod-datasets/output/dataset-fa78fd08-232b-431f-b8ce-c9819763fc9d-1796504275511.lance",
+      "eval_status": "completed",
+      "quality_after": {
+        "max_message_quality": 9,
+        "min_message_quality": 7,
+        "std_message_quality": 0.54,
+        "max_completion_quality": 10,
+        "median_message_quality": 8,
+        "min_completion_quality": 6,
+        "std_completion_quality": 0.41,
+        "average_message_quality": 8.34,
+        "median_completion_quality": 10,
+        "average_completion_quality": 9.96
+      },
+      "quality_before": {
+        "max_message_quality": 9,
+        "min_message_quality": 8,
+        "std_message_quality": 0.5,
+        "max_completion_quality": 9,
+        "median_message_quality": 9,
+        "min_completion_quality": 1,
+        "std_completion_quality": 2.5,
+        "average_message_quality": 8.51,
+        "median_completion_quality": 2,
+        "average_completion_quality": 3.38
+      }
+    }
+  }
+}

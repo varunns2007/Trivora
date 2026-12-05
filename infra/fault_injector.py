@@ -9,7 +9,7 @@ from typing import Any, Callable, Awaitable, Optional
 import httpx
 
 from backend.schemas import ALLOWED_SERVICES, FaultInjectionRequest, FaultInjectionResponse
-from infra.adapter import ALLOWED_IMAGE_TAGS, CONTAINER_NAME_MAP
+from infra.adapter import ALLOWED_IMAGE_TAGS, CONTAINER_NAME_MAP, recreate_service_container
 
 
 class FaultInjector:
@@ -140,28 +140,8 @@ class FaultInjector:
             import docker
 
             client = docker.from_env()
-            container_name = CONTAINER_NAME_MAP[service]
             target_image = ALLOWED_IMAGE_TAGS[service][version]
-            client.images.get(target_image)
-            container = client.containers.get(container_name)
-            attrs = container.attrs
-            cfg = attrs.get("Config", {})
-            host_cfg = attrs.get("HostConfig", {})
-            net_settings = attrs.get("NetworkSettings", {}).get("Networks", {})
-            new_env = [e for e in (cfg.get("Env") or []) if not e.startswith("VERSION=")]
-            new_env.append(f"VERSION={version}")
-            primary_net = next(iter(net_settings.keys()), None)
-            container.stop(timeout=5)
-            container.remove()
-            client.containers.run(
-                image=target_image,
-                name=container_name,
-                detach=True,
-                environment=new_env,
-                labels=dict(cfg.get("Labels") or {}),
-                ports=None,
-                network=primary_net,
-            )
-            return True, f"Deployed {target_image} for {service}"
+            created = recreate_service_container(client, service, target_image, version)
+            return True, f"Deployed {target_image} for {service} (id={created.short_id})"
         except Exception as exc:
             return False, f"Deploy {service}:{version} failed: {exc}"

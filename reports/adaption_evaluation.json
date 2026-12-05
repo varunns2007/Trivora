@@ -1,7 +1,33 @@
 {
   "total_records": 96,
-  "approved_count": 96,
-  "rejected_count": 0,
-  "acceptance_rate": 1.0,
-  "rejection_reasons": []
+  "approved_count": 57,
+  "rejected_count": 39,
+  "acceptance_rate": 0.5938,
+  "rejection_reasons": [
+    "Unsupported downgrade from 'socket_failure' to 'Ambiguous Incident / Insufficient Evidence'",
+    "Contradicted fault label (cpu_overload != disk_stress)",
+    "Enhanced completion omitted ground truth 'memory_pressure'",
+    "Contradicted fault label (cpu_overload != disk_stress)",
+    "Enhanced completion omitted ground truth 'disk_stress'",
+    "Contradicted fault label (cpu_overload != memory_pressure)",
+    "Contradicted fault label (cpu_overload != disk_stress)",
+    "Contradicted ground truth 'cpu_overload' as '\"cpu_overload\": \"Ruled out'",
+    "Enhanced completion omitted ground truth 'memory_pressure'",
+    "Enhanced completion omitted ground truth 'socket_failure'",
+    "Unsupported downgrade from 'packet_loss' to 'Ambiguous Incident'",
+    "Contradicted ground truth 'packet_loss' as '\"packet_loss\": \"Insufficient evidence'",
+    "Unsupported downgrade from 'packet_loss' to 'ambiguous_incident'",
+    "Contradicted fault label (network_delay != packet_loss)",
+    "Contradicted fault label (cpu_overload != disk_stress)",
+    "Enhanced completion omitted ground truth 'socket_failure'",
+    "Enhanced completion omitted ground truth 'disk_stress'",
+    "Enhanced completion omitted ground truth 'disk_stress'",
+    "Enhanced completion omitted ground truth 'disk_stress'",
+    "Enhanced completion omitted ground truth 'disk_stress'",
+    "Contradicted fault label (network_delay != socket_failure)",
+    "Unsupported downgrade from 'socket_failure' to 'ambiguous_incident'",
+    "Enhanced completion omitted ground truth 'disk_stress'",
+    "Enhanced completion omitted ground truth 'socket_failure'",
+    "Enhanced completion omitted ground truth 'network_delay'"
+  ]
 }

@@ -185,10 +185,26 @@ export interface AdaptionSnapshot {
   max_rows: number;
 }
 
+export interface GeminiQuotaStatus {
+  status: "available" | "rate_limited" | "daily_quota_exhausted" | "unconfigured" | string;
+  available: boolean;
+  quota_scope: string | null;
+  blocked_until: string | null;
+  retry_after_seconds: number | null;
+  retry_delay_seconds: number | null;
+  consecutive_429s: number;
+  blocked_calls_skipped: number;
+  last_error_code: number | null;
+  last_error: string | null;
+  last_checked_at: string | null;
+  model: string;
+}
+
 export interface ModelsResponse {
   models: ModelInfo[];
   recent_decisions: Array<RoutingDecisionMetadata & { incident_id: string }>;
   adaption?: AdaptionSnapshot;
+  gemini_quota?: GeminiQuotaStatus;
 }
 
 export interface MemoryEntry {
@@ -274,6 +290,8 @@ export interface SettingsResponse {
   adaption_enabled: boolean;
   infra_mode: string;
   gemini_configured: boolean;
+  gemini_status?: string;
+  gemini_quota?: GeminiQuotaStatus;
   gemini_model: string;
   l1_maxsize: number;
   l1_ttl_seconds: number;

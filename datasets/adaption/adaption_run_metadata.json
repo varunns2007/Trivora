@@ -1,0 +1,19 @@
+{
+  "completed_at": "2026-12-05T21:11:00Z",
+  "dataset_id": "6c4ca813-606c-48dc-a0f7-c6bf1721b527",
+  "run_id": "dataset-fa78fd08-232b-431f-b8ce-c9819763fc9d-1796504275511",
+  "submitted_records": 96,
+  "adapted_records": 96,
+  "approved_records": 57,
+  "rejected_records": 39,
+  "acceptance_rate": 0.5938,
+  "duration_seconds": 586.82,
+  "credits_consumed": 1.0,
+  "evaluation_summary": {
+    "grade_before": "C",
+    "grade_after": "A",
+    "score_before": 6.0,
+    "score_after": 9.2,
+    "improvement_percent": 53.3
+  }
+}

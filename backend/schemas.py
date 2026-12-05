@@ -334,6 +334,8 @@ class FaultInjectionRequest(BaseModel):
         "bad_deploy_v2",
         "ambiguous_fault",
         "memory_leak",
+        "cpu_overload",
+        "socket_failure",
         "clear",
     ]
     delay_ms: Optional[int] = Field(default=800, ge=50, le=5000)

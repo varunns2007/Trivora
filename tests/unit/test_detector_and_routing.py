@@ -184,7 +184,9 @@ def test_gemini_valid_invalid_and_timeout_handling() -> None:
     assert plan_timeout.source == PlanSource.FALLBACK
 
 
-def test_adaption_provider_disabled_by_default() -> None:
+def test_adaption_provider_disabled_by_default(monkeypatch) -> None:
+    monkeypatch.delenv("ADAPTION_ENABLED", raising=False)
+    monkeypatch.delenv("ADAPTION_API_KEY", raising=False)
     provider = AdaptionProvider()
     assert provider.is_available() is False
     assert provider.capabilities()["advisory_only"] is True
@@ -229,3 +231,119 @@ def test_trained_rcaeval_models_load_and_abstention_works() -> None:
     live_feats = extract_telemetry_window_features(hist, base)
     assert live_feats is not None
     assert set(live_feats.keys()) == set(FEATURE_NAMES)
+
+
+def test_gemini_circuit_breaker_daily_vs_per_minute_and_persistence(tmp_path) -> None:
+    from datetime import datetime, timedelta, timezone
+    from backend.db import OperationalDB
+
+    now = [datetime(2026, 12, 6, 12, 0, 0, tzinfo=timezone.utc)]
+    db = OperationalDB(db_path=str(tmp_path / "breaker.db"))
+    det = IncidentDetector()
+    inc1 = det.detect(
+        [_sample("gateway", depends_on=["orders"]), _sample("orders", depends_on=["inventory"], error_rate=0.4, log_signatures=["pool_exhausted"]), _sample("inventory")]
+    )
+    inc2 = det.detect(
+        [_sample("gateway", depends_on=["orders"]), _sample("orders", depends_on=["inventory"], error_rate=0.4, log_signatures=["pool_exhausted"]), _sample("inventory")]
+    )
+    assert inc1 is not None and inc2 is not None
+
+    calls = {"count": 0}
+
+    def _per_min_fail(_prompt: str, _timeout: float):
+        calls["count"] += 1
+        raise RuntimeError("429 RESOURCE_EXHAUSTED PerMinute retry in 15s {'retryDelay': '15s'}")
+
+    gp = GeminiProvider(
+        transport=_per_min_fail,
+        state_loader=lambda: db.load_provider_state("gemini_flash"),
+        state_saver=lambda st: db.save_provider_state("gemini_flash", st),
+        clock=lambda: now[0],
+    )
+    assert asyncio.run(gp.diagnose(inc1, {"history": []})) is None
+    assert calls["count"] == 1
+    assert gp.breaker_status == "rate_limited"
+    assert gp.quota_status()["quota_scope"] == "per_minute"
+    assert gp.is_available() is False
+
+    # Open breaker prevents second network call until retryDelay expires
+    assert asyncio.run(gp.diagnose(inc2, {"history": []})) is None
+    assert calls["count"] == 1
+    assert gp.blocked_calls_skipped == 1
+
+    # Advance past 15s cooldown -> breaker resets to available
+    now[0] = now[0] + timedelta(seconds=20)
+    assert gp.is_available() is True
+
+    # Simulate Daily Free Tier exhaustion -> persists across restart
+    def _daily_fail(_prompt: str, _timeout: float):
+        calls["count"] += 1
+        raise RuntimeError(
+            "429 RESOURCE_EXHAUSTED GenerateRequestsPerDayPerProjectPerModel-FreeTier retryDelay: '36000s'"
+        )
+
+    gp2 = GeminiProvider(
+        transport=_daily_fail,
+        state_loader=lambda: db.load_provider_state("gemini_flash"),
+        state_saver=lambda st: db.save_provider_state("gemini_flash", st),
+        clock=lambda: now[0],
+    )
+    assert asyncio.run(gp2.check_availability_once())["status"] == "daily_quota_exhausted"
+    assert calls["count"] == 2
+
+    # Simulated controller restart loads persisted daily exhaustion
+    gp_restarted = GeminiProvider(
+        transport=_daily_fail,
+        state_loader=lambda: db.load_provider_state("gemini_flash"),
+        state_saver=lambda st: db.save_provider_state("gemini_flash", st),
+        clock=lambda: now[0] + timedelta(minutes=5),
+    )
+    assert gp_restarted.is_available() is False
+    assert gp_restarted.quota_status()["status"] == "daily_quota_exhausted"
+    assert gp_restarted.quota_status()["quota_scope"] == "daily"
+    db.close()
+
+
+def test_gemini_max_one_call_per_unresolved_incident_and_fallback(tmp_path) -> None:
+    from backend.db import OperationalDB
+
+    det = IncidentDetector()
+    inc = det.detect(
+        [_sample("gateway", depends_on=["orders"]), _sample("orders", depends_on=["inventory"], error_rate=0.4, log_signatures=["pool_exhausted"]), _sample("inventory")]
+    )
+    assert inc is not None
+
+    calls = {"count": 0}
+
+    def _invalid_then_fail(_prompt: str, _timeout: float):
+        calls["count"] += 1
+        return "not-json", 5
+
+    gp = GeminiProvider(transport=_invalid_then_fail)
+    router = ModelRouter(gemini=gp)
+    plan1, meta1 = asyncio.run(
+        router.route(inc, {"tier": "miss", "plan": None}, [], benchmark_mode="memory_adaptive")
+    )
+    assert plan1 is not None
+    assert plan1.source == PlanSource.FALLBACK
+    assert meta1.llm_used is True
+    assert calls["count"] == 1
+
+    # Second route for the SAME unresolved incident must NOT call Gemini again
+    plan2, meta2 = asyncio.run(
+        router.route(inc, {"tier": "miss", "plan": None}, [], benchmark_mode="memory_adaptive")
+    )
+    assert plan2 is not None
+    assert plan2.source == PlanSource.FALLBACK
+    assert meta2.llm_used is False
+    assert meta2.llm_call_avoided is True
+    assert calls["count"] == 1
+
+    # Recent ESCALATED fingerprint suppresses 2s polling loop storms
+    db = OperationalDB(db_path=str(tmp_path / "escalated.db"))
+    db.create_incident(inc)
+    from backend.schemas import IncidentState
+
+    db.update_incident_state(inc.id, IncidentState.ESCALATED)
+    assert db.has_recent_escalated_fingerprint(inc.fingerprint, cooldown_seconds=60.0) is True
+    db.close()

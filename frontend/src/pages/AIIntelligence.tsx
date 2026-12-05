@@ -72,50 +72,68 @@ export function AIIntelligence({ models, selectedDetail, onRefresh }: Props) {
       </div>
 
       {/* Section 2: External Generative AI Reasoning Provider (Gemini) */}
-      {geminiModel && (
-        <div
-          className={`rounded-xl bg-[#0b1220] border p-5 space-y-3 ${
-            activeModelId === geminiModel.model_id
-              ? "border-purple-500/60"
-              : "border-slate-800"
-          }`}
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <span className="text-[10px] uppercase tracking-wider px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
-                External Reasoning Provider
+      {geminiModel && (() => {
+        const quota = models?.gemini_quota || (geminiModel.metadata?.quota as Record<string, unknown> | undefined);
+        const qStatus = String(quota?.status || (geminiModel.available ? "available" : "unconfigured"));
+        const blockedUntil = quota?.blocked_until ? String(quota.blocked_until) : null;
+        const quotaScope = quota?.quota_scope ? String(quota.quota_scope) : null;
+        const skippedCalls = Number(quota?.blocked_calls_skipped ?? 0);
+        const consecutive429 = Number(quota?.consecutive_429s ?? 0);
+        const badgeStyle =
+          qStatus === "available" && geminiModel.available
+            ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+            : qStatus === "rate_limited"
+            ? "bg-amber-500/15 text-amber-300 border-amber-500/30"
+            : "bg-rose-500/15 text-rose-300 border-rose-500/30";
+
+        return (
+          <div
+            className={`rounded-xl bg-[#0b1220] border p-5 space-y-3 ${
+              activeModelId === geminiModel.model_id
+                ? "border-purple-500/60"
+                : qStatus !== "available"
+                ? "border-amber-500/40"
+                : "border-slate-800"
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <span className="text-[10px] uppercase tracking-wider px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                  External Reasoning Provider
+                </span>
+                <h3 className="text-sm font-semibold text-slate-100 mt-1.5">
+                  {geminiModel.display_name} ({geminiModel.version})
+                </h3>
+              </div>
+              <span className={`text-xs font-medium px-2.5 py-1 rounded-md border ${badgeStyle}`}>
+                {geminiModel.readiness_detail}
               </span>
-              <h3 className="text-sm font-semibold text-slate-100 mt-1.5">
-                {geminiModel.display_name} ({geminiModel.version})
-              </h3>
             </div>
-            <span
-              className={`text-xs font-medium px-2.5 py-1 rounded-md border ${
-                geminiModel.available
-                  ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
-                  : "bg-rose-500/15 text-rose-300 border-rose-500/30"
-              }`}
-            >
-              {geminiModel.readiness_detail}
-            </span>
+            <p className="text-xs text-slate-400">
+              Invoked only when L1/L2 memory misses and Random Forest abstains or encounters unsupported/conflicting symptoms (max 1 request per unresolved incident, guarded by persistent quota circuit breaker).
+            </p>
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 text-xs">
+              <MiniStat label="Circuit Breaker" value={qStatus} />
+              <MiniStat label="Invocations" value={String(geminiModel.invocation_count)} />
+              <MiniStat label="Breaker Skips" value={String(skippedCalls)} />
+              <MiniStat label="Quota Scope / 429s" value={`${quotaScope || "none"} (${consecutive429})`} />
+              <MiniStat
+                label="Avg Latency"
+                value={geminiModel.avg_latency_ms !== null ? `${geminiModel.avg_latency_ms.toFixed(1)} ms` : "—"}
+              />
+              <MiniStat
+                label="Blocked Until"
+                value={blockedUntil ? blockedUntil.slice(0, 19) + "Z" : "Active"}
+              />
+            </div>
+            {geminiModel.last_error && (
+              <div className="rounded-lg bg-rose-500/10 border border-rose-500/30 px-3 py-2 text-xs text-rose-200 font-mono break-words">
+                Last Quota / API Error: {geminiModel.last_error.slice(0, 320)}
+              </div>
+            )}
           </div>
-          <p className="text-xs text-slate-400">
-            Invoked only when L1/L2 memory misses and Random Forest abstains or encounters unsupported/conflicting symptoms. Outputs strict Pydantic JSON validated by EvidenceValidator.
-          </p>
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
-            <MiniStat label="Invocations" value={String(geminiModel.invocation_count)} />
-            <MiniStat
-              label="Avg Latency"
-              value={geminiModel.avg_latency_ms !== null ? `${geminiModel.avg_latency_ms.toFixed(1)} ms` : "—"}
-            />
-            <MiniStat label="Deadline" value={`${geminiModel.timeout_seconds}s`} />
-            <MiniStat
-              label="Last Executed"
-              value={geminiModel.last_executed_at ? geminiModel.last_executed_at.slice(11, 19) + "Z" : "Never"}
-            />
-          </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Section 3: Adaption AI Labs Adaptive Data Panel */}
       <div className="rounded-xl bg-[#0b1220] border border-slate-800 p-5 space-y-4">

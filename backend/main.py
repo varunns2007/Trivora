@@ -26,6 +26,7 @@ from backend.intelligence.adaption.evaluation import evaluate_adaption_contribut
 from backend.intelligence.adaption.feedback_exporter import export_sanitized_feedback
 from backend.intelligence.adaption.knowledge_store import AdaptionKnowledgeStore
 from backend.intelligence.providers.adaption_interface import AdaptionProvider
+from backend.intelligence.providers.gemini import GeminiProvider
 from backend.intelligence.registry import ModelRegistry
 from backend.intelligence.specialists.isolation_forest import (
     DEFAULT_IF_MODEL_PATH,
@@ -101,8 +102,13 @@ class SentinelController:
         self.adaptation_runner = AdaptationRunner(
             client=self.adaption_client, store=self.adaption_store
         )
+        gemini = GeminiProvider(
+            state_loader=lambda: self.db.load_provider_state("gemini_flash"),
+            state_saver=lambda st: self.db.save_provider_state("gemini_flash", st),
+        )
         self.router = ModelRouter(
             registry=self.registry,
+            gemini=gemini,
             adaption_provider=self.adaption_provider,
             adaption_store=self.adaption_store,
         )
@@ -186,6 +192,11 @@ class SentinelController:
 
         incident = self.detector.detect(samples, active_root_services=active_roots)
         if incident is not None:
+            escalation_cooldown = float(os.getenv("ESCALATION_SUPPRESSION_SECONDS", "60.0"))
+            if self.db.has_recent_escalated_fingerprint(
+                incident.fingerprint, cooldown_seconds=escalation_cooldown
+            ):
+                return
             if wait_for_workflow:
                 await self.workflow.run(incident)
             else:
@@ -353,6 +364,7 @@ def create_app(
     async def get_models() -> dict[str, Any]:
         snap = controller.registry.snapshot()
         snap["adaption"] = controller.adaption_provider.snapshot()
+        snap["gemini_quota"] = controller.router.gemini.refresh_status()
         return snap
 
     @application.get("/api/adaption/status")
@@ -468,13 +480,16 @@ def create_app(
 
     @application.get("/api/settings")
     async def get_settings() -> dict[str, Any]:
+        gemini_quota = controller.router.gemini.refresh_status()
         return {
             "promotion_policy": controller.memory.promotion_policy,
             "benchmark_mode": controller.workflow.benchmark_mode,
             "demo_mode": os.getenv("DEMO_MODE", "true").lower() == "true",
             "adaption_enabled": os.getenv("ADAPTION_ENABLED", "false").lower() == "true",
             "infra_mode": controller.adapter.infra_mode,
-            "gemini_configured": controller.router.gemini.is_available(),
+            "gemini_configured": bool(gemini_quota.get("available")),
+            "gemini_status": gemini_quota.get("status"),
+            "gemini_quota": gemini_quota,
             "gemini_model": controller.router.gemini.model_name,
             "l1_maxsize": controller.memory.l1_maxsize,
             "l1_ttl_seconds": controller.memory.l1_ttl,

@@ -18,8 +18,11 @@ Endpoints:
 from __future__ import annotations
 
 import asyncio
+import gc
+import hashlib
 import math
 import os
+import socket
 import threading
 import time
 from collections import deque
@@ -60,8 +63,43 @@ class FaultState:
     error_rate: float = 0.35
     memory_leak: bool = False
     leaked_mb: int = 0
+    cpu_overload: bool = False
+    socket_failure: bool = False
+    fault_expires_at: float = 0.0
     log_signature: Optional[str] = None
-    _leak_buffers: list[bytes] = field(default_factory=list)
+    _leak_buffers: list[bytearray] = field(default_factory=list)
+    _cpu_stop_event: Optional[threading.Event] = None
+    _cpu_thread: Optional[threading.Thread] = None
+
+
+def _start_cpu_worker_locked() -> None:
+    if _fault._cpu_thread is not None and _fault._cpu_thread.is_alive():
+        return
+    ev = threading.Event()
+    _fault._cpu_stop_event = ev
+
+    def _burn() -> None:
+        seed = b"sentinelloop-cpu-stress"
+        salt = b"cpu-overload-salt"
+        while not ev.is_set() and time.monotonic() < _fault.fault_expires_at:
+            # pbkdf2_hmac releases Python's GIL while saturating 1 container core (~90-98% CPU)
+            seed = hashlib.pbkdf2_hmac("sha256", seed, salt, 35000)
+            time.sleep(0.002)
+        with _lock:
+            _fault.cpu_overload = False
+
+    t = threading.Thread(target=_burn, name="sentinelloop-cpu-fault", daemon=True)
+    _fault._cpu_thread = t
+    t.start()
+
+
+def _stop_cpu_worker_locked() -> None:
+    ev = _fault._cpu_stop_event
+    if ev is not None:
+        ev.set()
+    _fault.cpu_overload = False
+    _fault._cpu_stop_event = None
+    _fault._cpu_thread = None
 
 
 class FaultControlRequest(BaseModel):
@@ -213,7 +251,19 @@ async def work(response: Response) -> dict[str, Any]:
         ambiguous_fault = _fault.ambiguous_fault
         err_rate = _fault.error_rate
         memory_leak = _fault.memory_leak
+        socket_failure = _fault.socket_failure
         custom_sig = _fault.log_signature
+        if (latency_spike or memory_leak or socket_failure or _fault.cpu_overload) and _fault.fault_expires_at > 0 and time.monotonic() > _fault.fault_expires_at:
+            _fault.latency_spike = False
+            _fault.ambiguous_fault = False
+            _fault.memory_leak = False
+            _fault.socket_failure = False
+            _fault.leaked_mb = 0
+            _fault._leak_buffers.clear()
+            _stop_cpu_worker_locked()
+            latency_spike = False
+            memory_leak = False
+            socket_failure = False
 
     # Real v2 checkout regression in orders image
     if SERVICE == "orders" and VERSION == "v2":
@@ -229,17 +279,45 @@ async def work(response: Response) -> dict[str, Any]:
             "detail": "Orders v2 checkout handler threw an unhandled regression error",
         }
 
+    # Controlled socket / connection failure (genuine TCP connect ECONNREFUSED)
+    if socket_failure:
+        stride = max(1, round(1.0 / max(err_rate, 0.1)))
+        if req_num % stride == 0:
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.settimeout(0.2)
+            try:
+                s.connect(("127.0.0.1", 59999))
+            except OSError as exc:
+                elapsed_ms = (time.perf_counter() - started) * 1000.0
+                fail_sig = custom_sig or "socket_connection_failed"
+                _record_sample(elapsed_ms, ok=False, signature=fail_sig)
+                response.status_code = 503
+                return {
+                    "ok": False,
+                    "service": SERVICE,
+                    "version": VERSION,
+                    "error": fail_sig,
+                    "detail": f"{SERVICE} socket connection failure: {exc}",
+                }
+            finally:
+                s.close()
+
     # Controlled latency spike fault
     if latency_spike:
         await asyncio.sleep(delay_ms / 1000.0)
 
-    # Controlled memory leak fault (bounded growth for safe demo)
+    # Controlled memory leak fault (real dirty RSS pages, bounded <= 192MB)
     if memory_leak:
         with _lock:
-            if _fault.leaked_mb < 256:
+            if _fault.leaked_mb < 192:
+                chunk = bytearray(os.urandom(4096) * 256 * 4)  # 4 MB dirty non-CoW chunk
                 _fault.leaked_mb += 4
-                _fault._leak_buffers.append(b"x" * (1024 * 256))
+                _fault._leak_buffers.append(chunk)
         sig = custom_sig or "memory_pressure_warning"
+    elif _fault.cpu_overload:
+        sig = custom_sig or "cpu_saturation_warning"
+    elif latency_spike:
+        sig = custom_sig or "high_latency_detected"
     else:
         sig = None
 
@@ -358,21 +436,40 @@ async def control_fault(
             _fault.latency_spike = False
             _fault.ambiguous_fault = False
             _fault.memory_leak = False
+            _fault.socket_failure = False
+            _fault.fault_expires_at = 0.0
             _fault.leaked_mb = 0
             _fault._leak_buffers.clear()
+            _stop_cpu_worker_locked()
             _fault.log_signature = None
+            _samples.clear()
+            _log_signatures.clear()
+            gc.collect()
         elif mode == "latency_spike":
             _fault.latency_spike = True
             _fault.latency_ms = payload.delay_ms
+            _fault.fault_expires_at = time.monotonic() + 120.0
             _fault.log_signature = payload.log_signature or "high_latency_detected"
         elif mode == "ambiguous_fault":
             _fault.ambiguous_fault = True
             _fault.error_rate = payload.error_rate
             _fault.latency_ms = payload.delay_ms
+            _fault.fault_expires_at = time.monotonic() + 120.0
             _fault.log_signature = payload.log_signature or "worker_pool_exhausted"
         elif mode == "memory_leak":
             _fault.memory_leak = True
+            _fault.fault_expires_at = time.monotonic() + 120.0
             _fault.log_signature = payload.log_signature or "memory_pressure_warning"
+        elif mode == "cpu_overload":
+            _fault.cpu_overload = True
+            _fault.fault_expires_at = time.monotonic() + 90.0
+            _fault.log_signature = payload.log_signature or "cpu_saturation_warning"
+            _start_cpu_worker_locked()
+        elif mode == "socket_failure":
+            _fault.socket_failure = True
+            _fault.error_rate = max(payload.error_rate, 0.25)
+            _fault.fault_expires_at = time.monotonic() + 120.0
+            _fault.log_signature = payload.log_signature or "socket_connection_failed"
         else:
             raise HTTPException(status_code=422, detail=f"Unsupported service fault mode: {mode}")
 
