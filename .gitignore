@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+env/
+
+# Environment & Secrets
+.env
+*.pem
+*.key
+
+# SQLite & Persistent Data
+data/
+*.db
+*.db-shm
+*.db-wal
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+*.tsbuildinfo
+npm-debug.log*
+
+# Benchmark outputs & temporary artifacts
+benchmarks/results/*.csv
+benchmarks/results/*.json
+!contracts/fixtures/*.json
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

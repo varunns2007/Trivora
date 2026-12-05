@@ -1,0 +1,53 @@
+{
+  "orders_v2_error": {
+    "schema_version": "1.0",
+    "timestamp": "2026-12-05T13:30:00Z",
+    "service": "orders",
+    "version": "v2",
+    "config_revision": "demo-1",
+    "depends_on": ["inventory"],
+    "health": "up",
+    "window_seconds": 30,
+    "requests": 60,
+    "rps": 2.0,
+    "p95_ms": 180.0,
+    "error_rate": 0.30,
+    "cpu_pct": 12.0,
+    "memory_mb": 90.0,
+    "log_signatures": ["checkout_handler_error"]
+  },
+  "gateway_healthy": {
+    "schema_version": "1.0",
+    "timestamp": "2026-12-05T13:30:00Z",
+    "service": "gateway",
+    "version": "v1",
+    "config_revision": "demo-1",
+    "depends_on": ["orders"],
+    "health": "up",
+    "window_seconds": 30,
+    "requests": 60,
+    "rps": 2.0,
+    "p95_ms": 48.0,
+    "error_rate": 0.0,
+    "cpu_pct": 6.5,
+    "memory_mb": 64.0,
+    "log_signatures": []
+  },
+  "inventory_down": {
+    "schema_version": "1.0",
+    "timestamp": "2026-12-05T13:30:00Z",
+    "service": "inventory",
+    "version": "v1",
+    "config_revision": "demo-1",
+    "depends_on": [],
+    "health": "down",
+    "window_seconds": 30,
+    "requests": 0,
+    "rps": null,
+    "p95_ms": null,
+    "error_rate": null,
+    "cpu_pct": null,
+    "memory_mb": null,
+    "log_signatures": ["health_probe_failed"]
+  }
+}

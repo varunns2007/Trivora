@@ -1,0 +1,259 @@
+export type ServiceId = "gateway" | "orders" | "inventory";
+export type HealthState = "up" | "down" | "unknown";
+export type IncidentState =
+  | "DETECTED"
+  | "INVESTIGATING"
+  | "AWAITING_APPROVAL"
+  | "EXECUTING"
+  | "VERIFYING"
+  | "RECOVERY_FAILED"
+  | "RESOLVED"
+  | "ESCALATED";
+
+export type PlanSource = "l1" | "l2" | "specialist" | "gemini" | "fallback";
+export type ActionType = "restart" | "rollback" | "scale";
+
+export interface Telemetry {
+  schema_version: string;
+  timestamp: string;
+  service: ServiceId;
+  version: string;
+  config_revision: string;
+  depends_on: ServiceId[];
+  health: HealthState;
+  window_seconds: number;
+  requests: number;
+  rps: number | null;
+  p95_ms: number | null;
+  error_rate: number | null;
+  cpu_pct: number | null;
+  memory_mb: number | null;
+  log_signatures: string[];
+}
+
+export interface EvidenceItem {
+  id: string;
+  kind: string;
+  detail: string;
+}
+
+export interface IncidentContext {
+  dependency_health: Record<string, HealthState>;
+  traffic_band: "low" | "normal" | "high" | "unknown";
+  log_signatures: string[];
+}
+
+export interface Incident {
+  id: string;
+  schema_version: string;
+  created_at: string;
+  state: IncidentState;
+  root_service: ServiceId;
+  affected_services: ServiceId[];
+  symptom: string;
+  version: string;
+  config_revision: string;
+  fingerprint: string;
+  evidence: EvidenceItem[];
+  context: IncidentContext;
+}
+
+export interface ActionSpec {
+  type: ActionType;
+  service: ServiceId;
+  target_version: string | null;
+}
+
+export interface Plan {
+  incident_id: string;
+  root_cause: string;
+  evidence_ids: string[];
+  source: PlanSource;
+  action: ActionSpec;
+  fallback: ActionSpec | null;
+}
+
+export interface RoutingDecisionMetadata {
+  selected_model: string;
+  model_version: string;
+  reason: string;
+  inference_duration_ms: number;
+  historical_memory_used: boolean;
+  llm_call_avoided: boolean;
+  llm_used: boolean;
+  tokens_used: number;
+  fallback_reason: string | null;
+  memory_tier: string | null;
+  similarity_score: number | null;
+  context_validation_reason: string | null;
+  source_enum: PlanSource;
+}
+
+export interface AttemptRecord {
+  id: string;
+  incident_id: string;
+  attempt_number: number;
+  action: ActionSpec;
+  source: PlanSource;
+  status: string;
+  approval: string;
+  approval_expires_at: string | null;
+  started_at: string;
+  ended_at: string | null;
+  execution_detail: string | null;
+  verification: {
+    ok: boolean;
+    reason: string;
+    p95_ms?: number | null;
+    samples?: Array<{ probe: number; ok: boolean; latency_ms: number; error: string | null }>;
+  } | null;
+  routing_metadata: RoutingDecisionMetadata | null;
+}
+
+export interface EventRecord {
+  seq: number;
+  timestamp: string;
+  incident_id: string;
+  type: string;
+  detail: Record<string, unknown>;
+}
+
+export interface IncidentDetailResponse {
+  incident: Incident;
+  plan: Plan | null;
+  attempts: AttemptRecord[];
+  timeline: EventRecord[];
+  routing: RoutingDecisionMetadata | null;
+}
+
+export interface StatsResponse {
+  l1_hits: number;
+  l2_hits: number;
+  llm_calls: number;
+  incidents: number;
+  resolved: number;
+  l1_misses: number;
+  l2_misses: number;
+  llm_calls_avoided: number;
+  active_incidents: number;
+  escalated: number;
+  mttr_ms: number | null;
+  verified_success_rate: number | null;
+  promotion_policy: string;
+  benchmark_mode: string;
+  healthy_services: number;
+  unhealthy_services: number;
+}
+
+export interface ModelInfo {
+  model_id: string;
+  display_name: string;
+  category: string;
+  kind: "deterministic" | "trained_ml" | "similarity" | "llm" | "future_adapter";
+  provider: string;
+  version: string;
+  input_schema: string;
+  output_schema: string;
+  timeout_seconds: number;
+  evidence_requirements: string[];
+  available: boolean;
+  ready: boolean;
+  readiness_detail: string;
+  invocation_count: number;
+  avg_latency_ms: number | null;
+  last_latency_ms: number | null;
+  last_executed_at: string | null;
+  last_error: string | null;
+}
+
+export interface ModelsResponse {
+  models: ModelInfo[];
+  recent_decisions: Array<RoutingDecisionMetadata & { incident_id: string }>;
+}
+
+export interface MemoryEntry {
+  fingerprint: string;
+  action_key: string;
+  service: ServiceId;
+  version: string;
+  config_revision?: string;
+  trust_score: number;
+  successes: number;
+  failures: number;
+  last_outcome?: string;
+  updated_at: string;
+}
+
+export interface MemoryValidationAudit {
+  incident_id: string;
+  tier: string;
+  accepted: boolean;
+  reason: string;
+  fingerprint: string;
+  action_key: string;
+  trust_score: number;
+}
+
+export interface MemorySnapshot {
+  policy: string;
+  l1_maxsize: number;
+  l1_ttl_seconds: number;
+  l2_threshold: number;
+  counters: Record<string, number>;
+  l1_entries: MemoryEntry[];
+  l3_entries: MemoryEntry[];
+  recent_validations: MemoryValidationAudit[];
+}
+
+export interface BenchmarkRow {
+  id: number;
+  timestamp: string;
+  mode: string;
+  scenario: string;
+  cache_tier: string;
+  llm_calls: number;
+  tokens_used: number;
+  diagnosis_ms: number;
+  recovery_ms: number;
+  approval_wait_ms: number;
+  attempts: number;
+  verified: boolean;
+  unsafe_rejected: number;
+  policy: string;
+}
+
+export interface BenchmarkSummaryMode {
+  sample_count: number;
+  llm_calls: number;
+  tokens_used: number;
+  estimated_cost_usd: number;
+  median_diagnosis_ms: number | null;
+  diagnosis_range_ms: [number, number] | null;
+  median_recovery_ms: number | null;
+  recovery_range_ms: [number, number] | null;
+  success_rate: number | null;
+  cache_hit_rate: number | null;
+}
+
+export interface BenchmarkResponse {
+  rows: BenchmarkRow[];
+  summary: {
+    modes: Record<string, BenchmarkSummaryMode>;
+    pricing_assumptions: Record<string, unknown>;
+  } | null;
+}
+
+export interface SettingsResponse {
+  promotion_policy: string;
+  benchmark_mode: string;
+  demo_mode: boolean;
+  adaption_enabled: boolean;
+  infra_mode: string;
+  gemini_configured: boolean;
+  gemini_model: string;
+  l1_maxsize: number;
+  l1_ttl_seconds: number;
+  l2_threshold: number;
+  cooldown_seconds: number;
+  approval_ttl_seconds: number;
+}

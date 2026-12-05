@@ -1,0 +1,36 @@
+{
+  "unknown_service": {
+    "schema_version": "1.0",
+    "timestamp": "2026-12-05T13:30:00Z",
+    "service": "payments",
+    "version": "v1",
+    "config_revision": "demo-1",
+    "depends_on": [],
+    "health": "up",
+    "window_seconds": 30,
+    "requests": 10,
+    "rps": 0.5,
+    "p95_ms": 20.0,
+    "error_rate": 0.0,
+    "cpu_pct": null,
+    "memory_mb": null,
+    "log_signatures": []
+  },
+  "error_rate_out_of_range": {
+    "schema_version": "1.0",
+    "timestamp": "2026-12-05T13:30:00Z",
+    "service": "orders",
+    "version": "v1",
+    "config_revision": "demo-1",
+    "depends_on": ["inventory"],
+    "health": "up",
+    "window_seconds": 30,
+    "requests": 10,
+    "rps": 0.5,
+    "p95_ms": 20.0,
+    "error_rate": 1.5,
+    "cpu_pct": null,
+    "memory_mb": null,
+    "log_signatures": []
+  }
+}

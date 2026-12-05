@@ -1,0 +1,124 @@
+# SentinelLoop — Memory-Adaptive Autonomous Cloud Operations
+
+**Core Innovation:** Recovery-Verified Hierarchical Operational Memory with Adaptive Intelligence Allocation.  
+**Operational Cycle:** `Monitor → Detect → Remember → Diagnose → Authorize → Recover → Verify → Learn`
+
+SentinelLoop monitors an interconnected three-tier microservice stack (`Gateway → Orders → Inventory`), correlates cascading failures along service dependencies, checks hierarchical operational memory (**L1 TTLCache → L2 Cosine Similarity → L3 SQLite**) before invoking generative AI (**Gemini Flash**), governs every action with an independent deterministic **SafetyPolicy** and human approval gate, verifies actual post-action recovery via live probes, and learns from both successes and failures (**Verify-or-Pivot** + negative memory).
+
+---
+
+## Repository Structure
+
+```text
+app.py                      # Starter-compatible microservice (Gateway / Orders / Inventory)
+Dockerfile                  # Microservice image (supports SERVICE_VERSION=v1|v2)
+Dockerfile.controller       # Single-worker SentinelLoop controller image
+Dockerfile.frontend         # React/Vite + Nginx reverse proxy image
+compose.yaml                # Full stack orchestration (bound to 127.0.0.1:8000 & :8080)
+nginx.conf                  # Same-origin /api/ proxy to controller
+requirements.txt            # Pinned Python 3.11 dependencies
+.env.example                # Environment variable template
+
+contracts/fixtures/         # Frozen Contract A/B/C valid & invalid JSON fixtures
+backend/
+  main.py                   # FastAPI controller & Contract C + additive HTTP APIs
+  schemas.py                # Frozen Pydantic schemas (Telemetry, Incident, Plan, API)
+  telemetry.py              # Telemetry normalization & 30s rolling baselines
+  detector.py               # Anomaly detection & dependency-aware correlation
+  fingerprint.py            # Canonical sorted SHA-256 fingerprinting & L2 vectors
+  router.py                 # Adaptive ModelRouter with routing metadata logging
+  ai.py                     # EvidenceValidator & Gemini/Fallback diagnostician
+  memory.py                 # L1 TTLCache, L2 similarity, context validation, negative memory
+  db.py                     # L3 SQLite persistence (WAL mode, parameterized SQL)
+  policy.py                 # Deterministic safety policy (allowlists, locks, cooldowns, TTL)
+  executor.py               # Per-service locked recovery execution
+  verifier.py               # Independent verification (10s grace, 6x /work, p95<=400ms)
+  workflow.py               # Central state machine & Verify-or-Pivot engine
+  intelligence/
+    interfaces.py           # BaseSpecialist & IntelligenceProvider abstractions
+    registry.py             # Central ModelRegistry with per-model instrumentation
+    specialists/            # Models A-F (statistical, isolation_forest, trend, dependency, similarity, release)
+    providers/              # Gemini (Model G), LocalSpecialist, Fallback, Adaption interface (disabled)
+infra/
+  adapter.py                # Restricted Docker/HTTP infrastructure adapter (idempotent by attempt_id)
+  load_generator.py         # Continuous 2 req/s Gateway /work traffic generator
+  fault_injector.py         # Authenticated fault injection restricted to owned demo services
+frontend/                   # React + TypeScript + Vite + Tailwind + Recharts enterprise console
+tests/                      # Unit, integration, and end-to-end test suites
+benchmarks/                 # Controlled LLM-first vs Memory-adaptive benchmark runner
+docs/                       # Architecture, deployment, demo script, and limitations
+scripts/                    # Local dev & EC2 deployment helpers
+```
+
+---
+
+## Quick Start (Docker Compose)
+
+1. Copy `.env.example` to `.env` and set `GEMINI_API_KEY` and a strong `APPROVAL_TOKEN`:
+   ```bash
+   cp .env.example .env
+   ```
+2. Build the tagged `orders:v2` image (for Scenario 5 rollback) and start the stack:
+   ```bash
+   docker compose --profile build-v2 build orders_v2_image
+   docker compose up -d --build
+   docker compose ps
+   ```
+3. Open the Enterprise Operations Console at `http://localhost:8080` and Gateway at `http://localhost:8000/work`.
+
+---
+
+## Local Development (Without Docker)
+
+```powershell
+# 1. Install Python dependencies
+python -m pip install -r requirements.txt
+
+# 2. Install & build frontend
+cd frontend
+npm install
+npm run build
+cd ..
+
+# 3. Run unit, integration, and ASGI end-to-end tests
+python -m pytest -q
+
+# 4. Run controlled benchmark comparison (LLM-first vs Memory-adaptive)
+python -m benchmarks.runner
+```
+
+---
+
+## Frozen & Additive HTTP Endpoints
+
+| Method & Path | Purpose | Auth |
+|---|---|---|
+| `GET /api/health` | Controller health check | Public |
+| `GET /api/services` | Latest Contract A `Telemetry` for all services | Public |
+| `GET /api/incidents` | List correlated incidents | Public |
+| `GET /api/incidents/{id}` | Incident detail, plan, attempts, timeline, routing | Public |
+| `POST /api/incidents/{id}/approval` | Approve or deny pending action (`403`/`404`/`409`/`422`) | Token (`X-Approval-Token` or `Bearer`) |
+| `GET /api/stats` | L1/L2 hits, LLM calls, MTTR, recovery rate | Public |
+| `GET /api/events?after=0` | Sequential audit events | Public |
+| `GET /api/models` | Registered Models A–G, readiness & routing decisions | Public |
+| `GET /api/memory` | L1 cache, L3 entries, trust scores & context validations | Public |
+| `GET /api/benchmarks` | Recorded benchmark rows & mode summaries | Public |
+| `POST /api/benchmarks/run` | Execute controlled LLM-first vs Memory-adaptive benchmark | Token |
+| `POST /api/demo/faults` | Trigger controlled faults on owned demo services | Token |
+| `GET/POST /api/settings` | View/update `promotion_policy` (`mvp`/`enhanced`) & mode | `POST` requires Token |
+
+---
+
+## Four-Developer Ownership Map
+
+- **Developer 1 (Infrastructure):** `app.py`, `Dockerfile`, `compose.yaml`, `infra/adapter.py`, `infra/load_generator.py`, `infra/fault_injector.py`
+- **Developer 2 (AI & Monitoring):** `backend/telemetry.py`, `backend/detector.py`, `backend/fingerprint.py`, `backend/ai.py`, `backend/router.py`, `backend/intelligence/`
+- **Developer 3 (Memory & Recovery):** `backend/db.py`, `backend/memory.py`, `backend/policy.py`, `backend/executor.py`, `backend/verifier.py`, `backend/workflow.py`
+- **Developer 4 (Integration & UI):** `backend/schemas.py`, `backend/main.py`, `contracts/fixtures/`, `frontend/`, `benchmarks/`, `docs/`
+
+---
+
+## Additional Documentation
+
+- [Architecture, Memory & Routing Design](docs/architecture.md)
+- [AWS EC2 Deployment, Demo Script & Limitations](docs/deployment_and_demo.md)

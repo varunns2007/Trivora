@@ -1,0 +1,410 @@
+"""SentinelLoop FastAPI Controller & Shared API Server (Developer 4 integration).
+
+Single-worker in-process memory and workflow coordinator exposing Contract C HTTP APIs
+and additive intelligence/memory/benchmark/demo endpoints.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hmac
+import os
+from contextlib import asynccontextmanager
+from typing import Any, AsyncIterator, Optional
+
+from dotenv import dotenv_values, load_dotenv
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+
+from backend.db import OperationalDB
+from backend.detector import IncidentDetector
+from backend.executor import RecoveryExecutor
+from backend.intelligence.registry import ModelRegistry
+from backend.intelligence.specialists.isolation_forest import (
+    DEFAULT_IF_MODEL_PATH,
+    IsolationForestSpecialist,
+)
+from backend.intelligence.specialists.random_forest_rca import (
+    DEFAULT_RF_MODEL_PATH,
+    RandomForestRCASpecialist,
+)
+from backend.memory import HierarchicalMemory
+from backend.policy import SafetyPolicy
+from backend.router import ModelRouter
+from backend.schemas import (
+    ALLOWED_SERVICES,
+    ApprovalRequest,
+    ApprovalResponse,
+    EventsResponse,
+    FaultInjectionRequest,
+    FaultInjectionResponse,
+    HealthResponse,
+    IncidentDetailResponse,
+    IncidentsResponse,
+    ServicesResponse,
+    StatsResponse,
+)
+from backend.telemetry import TelemetryNormalizer
+from backend.verifier import IndependentVerifier
+from backend.workflow import ApprovalConflictError, IncidentNotFoundError, RecoveryWorkflow
+from benchmarks.runner import run_controlled_benchmark, summarize_benchmarks
+from infra.adapter import InfraAdapter
+from infra.fault_injector import FaultInjector
+from infra.load_generator import LoadGenerator
+
+load_dotenv(override=False)
+for _k, _v in dotenv_values().items():
+    if _v and not os.getenv(_k, "").strip():
+        os.environ[_k] = _v
+
+
+class SettingsUpdateRequest(BaseModel):
+    promotion_policy: Optional[str] = None
+    benchmark_mode: Optional[str] = None
+
+
+class SentinelController:
+    """Container holding all wired SentinelLoop subsystems."""
+
+    def __init__(
+        self,
+        *,
+        db_path: Optional[str] = None,
+        adapter: Optional[InfraAdapter] = None,
+        fault_injector: Optional[FaultInjector] = None,
+        verifier: Optional[IndependentVerifier] = None,
+        enable_background: bool = True,
+    ) -> None:
+        self.db = OperationalDB(db_path=db_path)
+        self.adapter = adapter or InfraAdapter()
+        self.fault_injector = fault_injector or FaultInjector()
+        self.normalizer = TelemetryNormalizer()
+        self.registry = ModelRegistry()
+        self.registry.register_specialist(
+            IsolationForestSpecialist(model_path=DEFAULT_IF_MODEL_PATH)
+        )
+        self.registry.register_specialist(
+            RandomForestRCASpecialist(model_path=DEFAULT_RF_MODEL_PATH)
+        )
+        self.router = ModelRouter(registry=self.registry)
+        self.detector = IncidentDetector(
+            normalizer=self.normalizer,
+            isolation_forest=self.registry.get_specialist("isolation_forest"),  # type: ignore[arg-type]
+            active_services_provider=self.db.active_root_services,
+        )
+        # Share the exact same specialist instances with the ModelRegistry
+        self.registry.register_specialist(self.detector.statistical)
+        self.registry.register_specialist(self.detector.isolation_forest)
+        self.registry.register_specialist(self.detector.trend_predictor)
+        self.registry.register_specialist(self.detector.dependency_rca)
+
+        self.memory = HierarchicalMemory(
+            db=self.db,
+            similarity=self.registry.get_specialist("l2_cosine_similarity"),  # type: ignore[arg-type]
+        )
+        self.policy = SafetyPolicy()
+        self.executor = RecoveryExecutor(adapter=self.adapter, policy=self.policy)
+        self.verifier = verifier or IndependentVerifier(adapter=self.adapter)
+        self.workflow = RecoveryWorkflow(
+            db=self.db,
+            memory=self.memory,
+            router=self.router,
+            policy=self.policy,
+            executor=self.executor,
+            verifier=self.verifier,
+        )
+        self.load_generator = LoadGenerator(
+            rps=float(os.getenv("LOAD_RPS", "2.0")),
+        )
+        self.enable_background = enable_background
+        self.telemetry_interval = float(os.getenv("TELEMETRY_INTERVAL_SECONDS", "2.0"))
+        self._poll_task: Optional[asyncio.Task[None]] = None
+        self._active_tasks: set[asyncio.Task[Any]] = set()
+        self._running = False
+
+    def startup(self) -> None:
+        reconciled = self.db.reconcile_interrupted_executions()
+        rebuilt = self.memory.rebuild_l1_from_db()
+        if reconciled or rebuilt:
+            self.db.add_event(
+                "system",
+                "controller_startup",
+                {"reconciled_incidents": reconciled, "rebuilt_l1_entries": rebuilt},
+            )
+        if self.enable_background:
+            self._running = True
+            self.load_generator.start()
+            self._poll_task = asyncio.create_task(
+                self._telemetry_loop(), name="sentinelloop-telemetry-loop"
+            )
+
+    async def shutdown(self) -> None:
+        self._running = False
+        await self.load_generator.stop()
+        if self._poll_task is not None:
+            self._poll_task.cancel()
+            try:
+                await self._poll_task
+            except asyncio.CancelledError:
+                pass
+            self._poll_task = None
+        for task in list(self._active_tasks):
+            task.cancel()
+        self.db.close()
+
+    async def poll_once(self, *, wait_for_workflow: bool = False) -> None:
+        """Collect one 2-second telemetry cycle, detect incidents, and launch workflow."""
+        self.workflow.expire_stale_approvals()
+        active_roots = self.db.active_root_services()
+        has_active = len(active_roots) > 0
+
+        raw_list = await asyncio.gather(
+            *(self.adapter.collect(svc) for svc in ALLOWED_SERVICES)
+        )
+        samples = [
+            self.normalizer.normalize(raw, active_incident=has_active)
+            for raw in raw_list
+        ]
+
+        incident = self.detector.detect(samples, active_root_services=active_roots)
+        if incident is not None:
+            if wait_for_workflow:
+                await self.workflow.run(incident)
+            else:
+                task = asyncio.create_task(self.workflow.run(incident))
+                self._active_tasks.add(task)
+                task.add_done_callback(self._active_tasks.discard)
+
+    async def _telemetry_loop(self) -> None:
+        while self._running:
+            try:
+                await self.poll_once()
+            except Exception as exc:
+                self.db.add_event("system", "telemetry_loop_error", {"error": str(exc)})
+            await asyncio.sleep(self.telemetry_interval)
+
+
+def _require_auth(
+    authorization: Optional[str] = Header(default=None),
+    x_approval_token: Optional[str] = Header(default=None),
+) -> None:
+    expected = os.getenv("APPROVAL_TOKEN", "change-me-local-dev-token").strip()
+    candidate = ""
+    if authorization and authorization.lower().startswith("bearer "):
+        candidate = authorization[7:].strip()
+    elif x_approval_token:
+        candidate = x_approval_token.strip()
+
+    if not expected or not candidate or not hmac.compare_digest(candidate, expected):
+        raise HTTPException(status_code=403, detail="Unauthorized: invalid or missing approval token")
+
+
+def create_app(
+    *,
+    db_path: Optional[str] = None,
+    adapter: Optional[InfraAdapter] = None,
+    fault_injector: Optional[FaultInjector] = None,
+    verifier: Optional[IndependentVerifier] = None,
+    enable_background: Optional[bool] = None,
+) -> FastAPI:
+    bg = (
+        enable_background
+        if enable_background is not None
+        else os.getenv("ENABLE_BACKGROUND_LOOPS", "true").lower() == "true"
+    )
+    controller = SentinelController(
+        db_path=db_path,
+        adapter=adapter,
+        fault_injector=fault_injector,
+        verifier=verifier,
+        enable_background=bg,
+    )
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        controller.startup()
+        try:
+            yield
+        finally:
+            await controller.shutdown()
+
+    application = FastAPI(
+        title="SentinelLoop Autonomous Cloud Operations API",
+        version="1.0.0",
+        description="Memory-Adaptive Autonomous Cloud Operations Controller",
+        lifespan=lifespan,
+    )
+    application.state.controller = controller
+
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_methods=["GET", "POST"],
+        allow_headers=["*"],
+    )
+
+    # ------------------------------------------------------------------
+    # Contract C — Frozen HTTP Endpoints
+    # ------------------------------------------------------------------
+
+    @application.get("/api/health", response_model=HealthResponse)
+    async def get_health() -> HealthResponse:
+        return HealthResponse(status="ok")
+
+    @application.get("/api/services", response_model=ServicesResponse)
+    async def get_services() -> ServicesResponse:
+        return ServicesResponse(services=controller.normalizer.latest_all())
+
+    @application.get("/api/incidents", response_model=IncidentsResponse)
+    async def get_incidents() -> IncidentsResponse:
+        return IncidentsResponse(incidents=controller.db.list_incidents())
+
+    @application.get("/api/incidents/{incident_id}", response_model=IncidentDetailResponse)
+    async def get_incident_detail(incident_id: str) -> IncidentDetailResponse:
+        inc = controller.db.get_incident(incident_id)
+        if inc is None:
+            raise HTTPException(status_code=404, detail=f"Incident {incident_id} not found")
+        plan, routing = controller.db.get_incident_plan_and_routing(incident_id)
+        attempts = controller.db.list_attempts(incident_id)
+        timeline = controller.db.get_events(after=0, incident_id=incident_id)
+        return IncidentDetailResponse(
+            incident=inc,
+            plan=plan,
+            attempts=attempts,
+            timeline=timeline,
+            routing=routing,
+        )
+
+    @application.post(
+        "/api/incidents/{incident_id}/approval",
+        response_model=ApprovalResponse,
+        dependencies=[Depends(_require_auth)],
+    )
+    async def post_incident_approval(
+        incident_id: str, body: ApprovalRequest
+    ) -> ApprovalResponse:
+        try:
+            new_state = await controller.workflow.approve(
+                incident_id, body.attempt_id, body.decision
+            )
+            return ApprovalResponse(
+                incident_id=incident_id,
+                attempt_id=body.attempt_id,
+                decision=body.decision,
+                state=new_state,
+            )
+        except IncidentNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ApprovalConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @application.get("/api/stats", response_model=StatsResponse)
+    async def get_stats() -> StatsResponse:
+        summary = controller.db.summary_stats()
+        latest_svcs = controller.normalizer.latest_all()
+        healthy_count = sum(1 for s in latest_svcs if s.health == "up" and (s.error_rate or 0.0) <= 0.10)
+        unhealthy_count = len(latest_svcs) - healthy_count
+        return StatsResponse(
+            l1_hits=summary.get("l1_hits", 0),
+            l2_hits=summary.get("l2_hits", 0),
+            llm_calls=summary.get("llm_calls", 0),
+            incidents=summary.get("incidents", 0),
+            resolved=summary.get("resolved", 0),
+            l1_misses=summary.get("l1_misses", 0),
+            l2_misses=summary.get("l2_misses", 0),
+            llm_calls_avoided=summary.get("llm_calls_avoided", 0),
+            active_incidents=summary.get("active_incidents", 0),
+            escalated=summary.get("escalated", 0),
+            mttr_ms=summary.get("mttr_ms"),
+            verified_success_rate=summary.get("verified_success_rate"),
+            promotion_policy=controller.memory.promotion_policy,
+            benchmark_mode=controller.workflow.benchmark_mode,
+            healthy_services=healthy_count,
+            unhealthy_services=unhealthy_count,
+        )
+
+    @application.get("/api/events", response_model=EventsResponse)
+    async def get_events(after: int = Query(default=0, ge=0)) -> EventsResponse:
+        return EventsResponse(events=controller.db.get_events(after=after))
+
+    # ------------------------------------------------------------------
+    # Additive Endpoints (Models, Memory, Benchmarks, Demo Faults, Settings)
+    # ------------------------------------------------------------------
+
+    @application.get("/api/models")
+    async def get_models() -> dict[str, Any]:
+        return controller.registry.snapshot()
+
+    @application.get("/api/memory")
+    async def get_memory() -> dict[str, Any]:
+        return controller.memory.snapshot()
+
+    @application.get("/api/benchmarks")
+    async def get_benchmarks() -> dict[str, Any]:
+        rows = controller.db.list_benchmarks()
+        return {
+            "rows": rows,
+            "summary": summarize_benchmarks(rows) if rows else None,
+        }
+
+    @application.post("/api/benchmarks/run", dependencies=[Depends(_require_auth)])
+    async def post_run_benchmarks(repetitions: int = Query(default=2, ge=1, le=10)) -> dict[str, Any]:
+        result = await run_controlled_benchmark(
+            repetitions=repetitions,
+            output_csv="benchmarks/results/latest_benchmark.csv",
+        )
+        for row in result["rows"]:
+            controller.db.insert_benchmark(row)
+        return result
+
+    @application.post(
+        "/api/demo/faults",
+        response_model=FaultInjectionResponse,
+        dependencies=[Depends(_require_auth)],
+    )
+    async def post_demo_fault(req: FaultInjectionRequest) -> FaultInjectionResponse:
+        if os.getenv("DEMO_MODE", "true").lower() != "true":
+            raise HTTPException(status_code=403, detail="Demo fault injection disabled")
+        res = await controller.fault_injector.inject(req)
+        controller.db.add_event(
+            "demo",
+            "fault_injected",
+            res.model_dump(mode="json"),
+        )
+        return res
+
+    @application.get("/api/settings")
+    async def get_settings() -> dict[str, Any]:
+        return {
+            "promotion_policy": controller.memory.promotion_policy,
+            "benchmark_mode": controller.workflow.benchmark_mode,
+            "demo_mode": os.getenv("DEMO_MODE", "true").lower() == "true",
+            "adaption_enabled": os.getenv("ADAPTION_ENABLED", "false").lower() == "true",
+            "infra_mode": controller.adapter.infra_mode,
+            "gemini_configured": controller.router.gemini.is_available(),
+            "gemini_model": controller.router.gemini.model_name,
+            "l1_maxsize": controller.memory.l1_maxsize,
+            "l1_ttl_seconds": controller.memory.l1_ttl,
+            "l2_threshold": controller.memory.similarity.threshold,
+            "cooldown_seconds": controller.policy.cooldown_seconds,
+            "approval_ttl_seconds": controller.policy.approval_ttl_seconds,
+        }
+
+    @application.post("/api/settings", dependencies=[Depends(_require_auth)])
+    async def update_settings(body: SettingsUpdateRequest) -> dict[str, Any]:
+        if body.promotion_policy is not None:
+            if body.promotion_policy not in {"mvp", "enhanced"}:
+                raise HTTPException(status_code=422, detail="promotion_policy must be 'mvp' or 'enhanced'")
+            controller.memory.promotion_policy = body.promotion_policy
+            controller.memory.rebuild_l1_from_db()
+        if body.benchmark_mode is not None:
+            if body.benchmark_mode not in {"memory_adaptive", "llm_first"}:
+                raise HTTPException(status_code=422, detail="benchmark_mode must be 'memory_adaptive' or 'llm_first'")
+            controller.workflow.benchmark_mode = body.benchmark_mode
+        return await get_settings()
+
+    return application
+
+
+app = create_app()

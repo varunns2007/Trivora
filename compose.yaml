@@ -1,0 +1,142 @@
+services:
+  inventory:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        SERVICE_VERSION: v1
+    image: sentinelloop-inventory:v1
+    container_name: sentinelloop-inventory
+    environment:
+      - SERVICE=inventory
+      - VERSION=v1
+      - CONFIG_REVISION=demo-1
+      - DOWNSTREAM=
+      - DEMO_MODE=${DEMO_MODE:-true}
+      - APPROVAL_TOKEN=${APPROVAL_TOKEN:-change-me-local-dev-token}
+    labels:
+      - "sentinelloop.service=inventory"
+      - "sentinelloop.managed=true"
+    networks:
+      - sentinelloop-net
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+
+  orders:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        SERVICE_VERSION: v1
+    image: sentinelloop-orders:v1
+    container_name: sentinelloop-orders
+    environment:
+      - SERVICE=orders
+      - VERSION=v1
+      - CONFIG_REVISION=demo-1
+      - DOWNSTREAM=http://inventory:8000
+      - DEMO_MODE=${DEMO_MODE:-true}
+      - APPROVAL_TOKEN=${APPROVAL_TOKEN:-change-me-local-dev-token}
+    labels:
+      - "sentinelloop.service=orders"
+      - "sentinelloop.managed=true"
+    depends_on:
+      - inventory
+    networks:
+      - sentinelloop-net
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+
+  orders_v2_image:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        SERVICE_VERSION: v2
+    image: sentinelloop-orders:v2
+    profiles: ["build-v2"]
+
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        SERVICE_VERSION: v1
+    image: sentinelloop-gateway:v1
+    container_name: sentinelloop-gateway
+    environment:
+      - SERVICE=gateway
+      - VERSION=v1
+      - CONFIG_REVISION=demo-1
+      - DOWNSTREAM=http://orders:8000
+      - DEMO_MODE=${DEMO_MODE:-true}
+      - APPROVAL_TOKEN=${APPROVAL_TOKEN:-change-me-local-dev-token}
+    labels:
+      - "sentinelloop.service=gateway"
+      - "sentinelloop.managed=true"
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      - orders
+    networks:
+      - sentinelloop-net
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+
+  controller:
+    build:
+      context: .
+      dockerfile: Dockerfile.controller
+    image: sentinelloop-controller:v1
+    container_name: sentinelloop-controller
+    environment:
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - GEMINI_MODEL=${GEMINI_MODEL:-gemini-3.5-flash-lite}
+      - DB_PATH=/data/sentinel.db
+      - APPROVAL_TOKEN=${APPROVAL_TOKEN:-change-me-local-dev-token}
+      - DEMO_MODE=${DEMO_MODE:-true}
+      - ADAPTION_ENABLED=${ADAPTION_ENABLED:-false}
+      - INFRA_MODE=docker
+      - GATEWAY_URL=http://gateway:8000
+      - ORDERS_URL=http://orders:8000
+      - INVENTORY_URL=http://inventory:8000
+      - PROMOTION_POLICY=${PROMOTION_POLICY:-mvp}
+    volumes:
+      - sentinel_data:/data
+      # Restricted solely to the controller/adapter container; never mounted to frontend or LLM
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      - gateway
+      - orders
+      - inventory
+    networks:
+      - sentinelloop-net
+
+  dashboard:
+    build:
+      context: .
+      dockerfile: Dockerfile.frontend
+    image: sentinelloop-dashboard:v1
+    container_name: sentinelloop-dashboard
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      - controller
+    networks:
+      - sentinelloop-net
+
+volumes:
+  sentinel_data:
+
+networks:
+  sentinelloop-net:
+    driver: bridge
