@@ -347,3 +347,89 @@ def test_gemini_max_one_call_per_unresolved_incident_and_fallback(tmp_path) -> N
     db.update_incident_state(inc.id, IncidentState.ESCALATED)
     assert db.has_recent_escalated_fingerprint(inc.fingerprint, cooldown_seconds=60.0) is True
     db.close()
+
+
+def test_poll_once_suppresses_continuous_escalation_beyond_60s_then_redetects_after_clear(tmp_path) -> None:
+    import httpx
+    from backend.main import SentinelController
+    from infra.adapter import InfraAdapter
+
+    state = {"fault": True}
+
+    async def _collect(svc: str) -> dict:
+        if svc == "orders" and state["fault"]:
+            return {
+                "service": "orders",
+                "version": "v1",
+                "config_revision": "demo-1",
+                "depends_on": ["inventory"],
+                "health": "up",
+                "requests": 20,
+                "rps": 2.0,
+                "p95_ms": 950.0,
+                "error_rate": 0.45,
+                "cpu_pct": 2.0,
+                "memory_mb": 50.0,
+                "log_signatures": ["worker_pool_exhausted"],
+            }
+        return {
+            "service": svc,
+            "version": "v1",
+            "config_revision": "demo-1",
+            "depends_on": ["orders"] if svc == "gateway" else (["inventory"] if svc == "orders" else []),
+            "health": "up",
+            "requests": 20,
+            "rps": 2.0,
+            "p95_ms": 20.0,
+            "error_rate": 0.0,
+            "cpu_pct": 0.5,
+            "memory_mb": 50.0,
+            "log_signatures": [],
+        }
+
+    class _MockAdapter(InfraAdapter):
+        async def collect(self, service: str):
+            return await _collect(service)
+
+        async def execute(self, action, attempt_id: str):
+            return {"ok": False, "detail": "Simulated failure for escalation"}
+
+    ctrl = SentinelController(
+        db_path=str(tmp_path / "storm.db"),
+        adapter=_MockAdapter(infra_mode="http"),
+        enable_background=False,
+    )
+    # Disable fallback & Gemini so incident escalates cleanly
+    ctrl.router.gemini._api_key = ""  # type: ignore[attr-defined]
+    ctrl.router.gemini.api_key = ""
+    ctrl.router.gemini._transport = None
+    ctrl.router.fallback_provider.diagnose = lambda *_a, **_kw: asyncio.sleep(0, result=None)  # type: ignore[method-assign]
+
+    async def _run() -> None:
+        # Warm healthy baseline first
+        state["fault"] = False
+        for _ in range(5):
+            await ctrl.poll_once(wait_for_workflow=True)
+        assert len(ctrl.db.list_incidents()) == 0
+
+        # Persistent fault creates 1 ESCALATED incident and never storms on subsequent polls
+        state["fault"] = True
+        for _ in range(5):
+            await ctrl.poll_once(wait_for_workflow=True)
+        incs_during = ctrl.db.list_incidents()
+        assert len(incs_during) == 1
+        assert incs_during[0].state.value == "ESCALATED"
+
+        # Fault clears cleanly -> healthy poll resets suppression
+        state["fault"] = False
+        ctrl.detector.statistical.reset_streaks()
+        await ctrl.poll_once(wait_for_workflow=True)
+
+        # New genuinely recurring fault after healthy period IS detected immediately
+        state["fault"] = True
+        for _ in range(3):
+            await ctrl.poll_once(wait_for_workflow=True)
+        assert len(ctrl.db.list_incidents()) == 2
+
+    asyncio.run(_run())
+    ctrl.db.close()

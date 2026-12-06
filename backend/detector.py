@@ -41,6 +41,7 @@ class IncidentDetector:
         self.isolation_forest = isolation_forest or IsolationForestSpecialist()
         self.dependency_rca = dependency_rca or DependencyGraphRCA()
         self._active_services_provider = active_services_provider
+        self.last_anomalous_services: set[str] = set()
 
     def detect(
         self,
@@ -127,7 +128,10 @@ class IncidentDetector:
                     }
 
         if not anomalies:
+            self.last_anomalous_services = set()
             return None
+
+        self.last_anomalous_services = set(anomalies.keys())
 
         # Model D — Dependency-aware RCA
         rca = self.dependency_rca.analyze(latest_by_service, anomalies)

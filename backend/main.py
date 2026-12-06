@@ -145,6 +145,8 @@ class SentinelController:
         self._poll_task: Optional[asyncio.Task[None]] = None
         self._active_tasks: set[asyncio.Task[Any]] = set()
         self._running = False
+        self._last_healthy_at: dict[str, str] = {}
+        self._suppressed_escalated: dict[str, str] = {}
 
     def startup(self) -> None:
         reconciled = self.db.reconcile_interrupted_executions()
@@ -191,16 +193,34 @@ class SentinelController:
         ]
 
         incident = self.detector.detect(samples, active_root_services=active_roots)
+        for s in samples:
+            if s.service not in self.detector.last_anomalous_services and s.health == "up":
+                self._last_healthy_at[s.service] = s.timestamp
+                for fp, fp_svc in list(self._suppressed_escalated.items()):
+                    if fp_svc == s.service:
+                        self._suppressed_escalated.pop(fp, None)
+
         if incident is not None:
             escalation_cooldown = float(os.getenv("ESCALATION_SUPPRESSION_SECONDS", "60.0"))
-            if self.db.has_recent_escalated_fingerprint(
-                incident.fingerprint, cooldown_seconds=escalation_cooldown
+            since_healthy = self._last_healthy_at.get(incident.root_service)
+            if incident.fingerprint in self._suppressed_escalated or self.db.has_recent_escalated_fingerprint(
+                incident.fingerprint,
+                cooldown_seconds=escalation_cooldown,
+                since_iso=since_healthy,
             ):
                 return
+
+            async def _run_workflow() -> None:
+                from backend.schemas import IncidentState
+
+                final_state = await self.workflow.run(incident)
+                if final_state == IncidentState.ESCALATED:
+                    self._suppressed_escalated[incident.fingerprint] = incident.root_service
+
             if wait_for_workflow:
-                await self.workflow.run(incident)
+                await _run_workflow()
             else:
-                task = asyncio.create_task(self.workflow.run(incident))
+                task = asyncio.create_task(_run_workflow())
                 self._active_tasks.add(task)
                 task.add_done_callback(self._active_tasks.discard)
 

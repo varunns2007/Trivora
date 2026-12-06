@@ -340,10 +340,14 @@ class OperationalDB:
         return {r["root_service"] for r in rows}
 
     def has_recent_escalated_fingerprint(
-        self, fingerprint: str, cooldown_seconds: float = 60.0
+        self,
+        fingerprint: str,
+        cooldown_seconds: float = 60.0,
+        *,
+        since_iso: Optional[str] = None,
     ) -> bool:
-        """Return True if this identical incident fingerprint escalated within cooldown_seconds."""
-        if cooldown_seconds <= 0:
+        """Return True if this fingerprint escalated continuously since healthy or within cooldown."""
+        if cooldown_seconds <= 0 and not since_iso:
             return False
         with self._lock:
             row = self._conn.execute(
@@ -356,6 +360,9 @@ class OperationalDB:
 
         try:
             ts = datetime.fromisoformat(str(row["updated_at"]).replace("Z", "+00:00"))
+            if since_iso is not None:
+                since_dt = datetime.fromisoformat(str(since_iso).replace("Z", "+00:00"))
+                return ts > since_dt
             return (datetime.now(timezone.utc) - ts).total_seconds() < cooldown_seconds
         except Exception:
             return False
