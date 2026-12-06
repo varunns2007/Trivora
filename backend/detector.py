@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import time
 import uuid
 from typing import Any, Callable, Optional
 
@@ -42,11 +44,15 @@ class IncidentDetector:
         self.dependency_rca = dependency_rca or DependencyGraphRCA()
         self._active_services_provider = active_services_provider
         self.last_anomalous_services: set[str] = set()
+        self._last_cloud_if_ts: dict[str, float] = {}
+        self._cloud_if_interval = float(os.getenv("CLOUD_IF_POLL_INTERVAL_SECONDS", "3.0"))
 
     def detect(
         self,
         samples: list[Telemetry],
         active_root_services: Optional[set[str]] = None,
+        *,
+        confirmed_down_services: Optional[set[str]] = None,
     ) -> Optional[Incident]:
         """Analyze recent telemetry list and return a correlated Incident or None."""
         if not samples:
@@ -68,6 +74,17 @@ class IncidentDetector:
         # artifact and no incident is active
         for sample in samples:
             self.isolation_forest.observe_healthy(sample, active_incident=has_active_incident)
+
+        # Event-driven Docker confirmation: when Docker reports container stopped/died AND
+        # live HTTP /health confirms "down", fast-track Model A down streak corroboration.
+        if confirmed_down_services:
+            for svc in confirmed_down_services:
+                sample = latest_by_service.get(svc)
+                if sample is not None and sample.health == "down":
+                    self.statistical._down_streaks[svc] = max(
+                        self.statistical._down_streaks[svc],
+                        max(0, self.statistical.consecutive_down_threshold - 1),
+                    )
 
         # Model A — Mandatory deterministic statistical anomaly detector
         stat_result = self.statistical.analyze(samples, baselines_by_service)
@@ -92,16 +109,14 @@ class IncidentDetector:
 
         # Model B — Isolation Forest multivariate evaluation (never replaces hard outage rules)
         iso_by_service: dict[str, dict[str, Any]] = {}
-        if self.isolation_forest.info.ready:
+        has_hard_outage = any(info.get("symptom") == "service_down" for info in anomalies.values())
+        now_mono = time.monotonic()
+        if self.isolation_forest.info.ready and not has_hard_outage:
             for sample in samples:
+                if sample.health == "down":
+                    continue
                 hist = self.normalizer.history(sample.service) or [sample]
                 base_obj = self.normalizer.healthy_baseline_obj(sample.service)
-                iso_res = self.isolation_forest.analyze(
-                    sample,
-                    history=hist,
-                    baseline=base_obj,
-                )
-                iso_by_service[sample.service] = iso_res
                 cpu_spike = (sample.cpu_pct or 0.0) > max(
                     (base_obj.cpu_median or 0.0) * 3.0, 25.0
                 )
@@ -114,6 +129,18 @@ class IncidentDetector:
                     or cpu_spike
                     or mem_spike
                 )
+                use_cloud_if = service_degraded or (
+                    (now_mono - self._last_cloud_if_ts.get(sample.service, 0.0)) >= self._cloud_if_interval
+                )
+                if use_cloud_if:
+                    self._last_cloud_if_ts[sample.service] = now_mono
+                iso_res = self.isolation_forest.analyze(
+                    sample,
+                    history=hist,
+                    baseline=base_obj,
+                    use_cloud=use_cloud_if,
+                )
+                iso_by_service[sample.service] = iso_res
                 if (
                     sample.service not in anomalies
                     and iso_res.get("anomalous")

@@ -56,7 +56,8 @@ export const api = {
   getIncidentDetail: (id: string) =>
     fetchJson<IncidentDetailResponse>(`/api/incidents/${encodeURIComponent(id)}`),
   getStats: () => fetchJson<StatsResponse>("/api/stats"),
-  getEvents: (after = 0) => fetchJson<{ events: EventRecord[] }>(`/api/events?after=${after}`),
+  getEvents: (after = 0, limit = 100) =>
+    fetchJson<{ events: EventRecord[] }>(`/api/events?after=${after}&limit=${limit}`),
   getModels: () => fetchJson<ModelsResponse>("/api/models"),
   getMemory: () => fetchJson<MemorySnapshot>("/api/memory"),
   getBenchmarks: () => fetchJson<BenchmarkResponse>("/api/benchmarks"),

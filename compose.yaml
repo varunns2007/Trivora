@@ -111,6 +111,7 @@ services:
       - CLOUD_API_TOKEN=${CLOUD_API_TOKEN:-}
       - CLOUD_TIMEOUT_SECONDS=${CLOUD_TIMEOUT_SECONDS:-5.0}
       - INFRA_MODE=docker
+      - L1_TTL_SECONDS=${L1_TTL_SECONDS:-3600}
       - GATEWAY_URL=http://gateway:8000
       - ORDERS_URL=http://orders:8000
       - INVENTORY_URL=http://inventory:8000

@@ -8,7 +8,10 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import inspect
 import os
+import threading
+import time
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Optional
 
@@ -144,13 +147,20 @@ class SentinelController:
             policy=self.policy,
             executor=self.executor,
             verifier=self.verifier,
+            cloud_ml=self.cloud_ml,
+            enable_post_recovery_monitor=enable_background,
         )
         self.load_generator = LoadGenerator(
-            rps=float(os.getenv("LOAD_RPS", "2.0")),
+            rps=float(os.getenv("LOAD_RPS", "4.0")),
         )
         self.enable_background = enable_background
-        self.telemetry_interval = float(os.getenv("TELEMETRY_INTERVAL_SECONDS", "2.0"))
+        self.telemetry_interval = float(os.getenv("TELEMETRY_INTERVAL_SECONDS", "0.75"))
         self._poll_task: Optional[asyncio.Task[None]] = None
+        self._poll_lock = asyncio.Lock()
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._docker_event_stop = threading.Event()
+        self._docker_event_thread: Optional[threading.Thread] = None
+        self._recent_docker_event_at: dict[str, float] = {}
         self._active_tasks: set[asyncio.Task[Any]] = set()
         self._running = False
         self._last_healthy_at: dict[str, str] = {}
@@ -169,14 +179,99 @@ class SentinelController:
             if self.cloud_ml.cloud_url:
                 self.cloud_ml.probe_health()
             self._running = True
+            self._docker_event_stop.clear()
+            try:
+                self._loop = asyncio.get_running_loop()
+            except RuntimeError:
+                self._loop = None
             self.load_generator.start()
             self._poll_task = asyncio.create_task(
                 self._telemetry_loop(), name="sentinelloop-telemetry-loop"
             )
+            if self.adapter.infra_mode == "docker" and hasattr(self.adapter, "watch_docker_events"):
+                self._docker_event_thread = threading.Thread(
+                    target=self.adapter.watch_docker_events,
+                    args=(self._on_docker_event_threadsafe, self._docker_event_stop),
+                    name="sentinelloop-docker-events",
+                    daemon=True,
+                )
+                self._docker_event_thread.start()
+
+    def _on_docker_event_threadsafe(self, event: dict[str, Any]) -> None:
+        action = str(event.get("action") or "")
+        base_action = action.split(":", 1)[0]
+        if base_action not in {"stop", "die", "oom"} and action != "health_status: unhealthy":
+            return
+        svc = str(event.get("service") or "")
+        if svc not in ALLOWED_SERVICES:
+            return
+        now = time.monotonic()
+        if (now - self._recent_docker_event_at.get(svc, 0.0)) < 1.5:
+            return
+        event["received_mono"] = time.perf_counter()
+        if self._loop is not None and not self._loop.is_closed():
+            self._loop.call_soon_threadsafe(self._schedule_docker_event, event)
+
+    def _schedule_docker_event(self, event: dict[str, Any]) -> None:
+        if not self._running:
+            return
+        task = asyncio.create_task(
+            self._handle_docker_event(event),
+            name=f"docker-event-{event.get('service')}",
+        )
+        self._active_tasks.add(task)
+        task.add_done_callback(self._active_tasks.discard)
+
+    async def _collect_service(self, service: str, *, include_stats: bool = True) -> dict[str, Any]:
+        fn = self.adapter.collect
+        try:
+            sig = inspect.signature(fn)
+            if "include_stats" in sig.parameters:
+                return await fn(service, include_stats=include_stats)
+        except Exception:
+            pass
+        return await fn(service)
+
+    async def _handle_docker_event(self, event: dict[str, Any]) -> None:
+        svc = str(event.get("service") or "")
+        action = str(event.get("action") or "")
+        ev_mono = float(event.get("received_mono") or time.perf_counter())
+        active_roots = self.db.active_root_services()
+        if svc in active_roots:
+            # Expected stop/die during our own recovery restart/rollback
+            return
+
+        # Confirm container state + live /health before fast-tracking detection
+        readiness = await self.adapter.check_readiness(svc)
+        if readiness.get("ready"):
+            return
+
+        now = time.monotonic()
+        if (now - self._recent_docker_event_at.get(svc, 0.0)) < 1.5:
+            return
+        self._recent_docker_event_at[svc] = now
+
+        self.db.add_event(
+            "system",
+            "docker_event_detected",
+            {
+                "service": svc,
+                "action": action,
+                "container_running": readiness.get("container_running"),
+                "health": readiness.get("health"),
+            },
+        )
+        await self.poll_once(
+            confirmed_down_services={svc},
+            trigger="docker_event",
+            trigger_started_mono=ev_mono,
+        )
 
     async def shutdown(self) -> None:
         self._running = False
+        self._docker_event_stop.set()
         await self.load_generator.stop()
+        await self.workflow.shutdown()
         if self._poll_task is not None:
             self._poll_task.cancel()
             try:
@@ -186,56 +281,92 @@ class SentinelController:
             self._poll_task = None
         for task in list(self._active_tasks):
             task.cancel()
+        if hasattr(self.adapter, "aclose"):
+            await self.adapter.aclose()
         self.cloud_ml.close()
         self.db.close()
 
-    async def poll_once(self, *, wait_for_workflow: bool = False) -> None:
-        """Collect one 2-second telemetry cycle, detect incidents, and launch workflow."""
-        self.workflow.expire_stale_approvals()
-        active_roots = self.db.active_root_services()
-        has_active = len(active_roots) > 0
+    async def poll_once(
+        self,
+        *,
+        wait_for_workflow: bool = False,
+        confirmed_down_services: Optional[set[str]] = None,
+        trigger: str = "polling",
+        trigger_started_mono: Optional[float] = None,
+    ) -> None:
+        """Collect one telemetry cycle, detect incidents, and launch recovery workflow."""
+        async with self._poll_lock:
+            cycle_started = trigger_started_mono or time.perf_counter()
+            cloud_before = int(getattr(self.cloud_ml, "request_count", 0))
+            self.workflow.expire_stale_approvals()
+            active_roots = self.db.active_root_services()
+            has_active = len(active_roots) > 0
 
-        raw_list = await asyncio.gather(
-            *(self.adapter.collect(svc) for svc in ALLOWED_SERVICES)
-        )
-        samples = [
-            self.normalizer.normalize(raw, active_incident=has_active)
-            for raw in raw_list
-        ]
+            raw_list = await asyncio.gather(
+                *(
+                    self._collect_service(svc, include_stats=(trigger != "docker_event"))
+                    for svc in ALLOWED_SERVICES
+                )
+            )
+            samples = [
+                self.normalizer.normalize(raw, active_incident=has_active)
+                for raw in raw_list
+            ]
 
-        incident = await asyncio.to_thread(
-            self.detector.detect, samples, active_root_services=active_roots
-        )
-        for s in samples:
-            if s.service not in self.detector.last_anomalous_services and s.health == "up":
-                self._last_healthy_at[s.service] = s.timestamp
-                for fp, fp_svc in list(self._suppressed_escalated.items()):
-                    if fp_svc == s.service:
-                        self._suppressed_escalated.pop(fp, None)
+            detect_t0 = time.perf_counter()
+            incident = await asyncio.to_thread(
+                self.detector.detect,
+                samples,
+                active_root_services=active_roots,
+                confirmed_down_services=confirmed_down_services,
+            )
+            detect_done = time.perf_counter()
+            dependency_correlation_ms = round((detect_done - detect_t0) * 1000.0, 2)
+            detection_ms = round((detect_done - cycle_started) * 1000.0, 2)
+            detection_cloud_requests = max(
+                0, int(getattr(self.cloud_ml, "request_count", 0)) - cloud_before
+            )
 
-        if incident is not None:
-            escalation_cooldown = float(os.getenv("ESCALATION_SUPPRESSION_SECONDS", "60.0"))
-            since_healthy = self._last_healthy_at.get(incident.root_service)
-            if incident.fingerprint in self._suppressed_escalated or self.db.has_recent_escalated_fingerprint(
-                incident.fingerprint,
-                cooldown_seconds=escalation_cooldown,
-                since_iso=since_healthy,
-            ):
-                return
+            for s in samples:
+                if s.service not in self.detector.last_anomalous_services and s.health == "up":
+                    self._last_healthy_at[s.service] = s.timestamp
+                    for fp, fp_svc in list(self._suppressed_escalated.items()):
+                        if fp_svc == s.service:
+                            self._suppressed_escalated.pop(fp, None)
 
-            async def _run_workflow() -> None:
-                from backend.schemas import IncidentState
+            if incident is not None:
+                escalation_cooldown = float(os.getenv("ESCALATION_SUPPRESSION_SECONDS", "60.0"))
+                since_healthy = self._last_healthy_at.get(incident.root_service)
+                if incident.fingerprint in self._suppressed_escalated or self.db.has_recent_escalated_fingerprint(
+                    incident.fingerprint,
+                    cooldown_seconds=escalation_cooldown,
+                    since_iso=since_healthy,
+                ):
+                    return
 
-                final_state = await self.workflow.run(incident)
-                if final_state == IncidentState.ESCALATED:
-                    self._suppressed_escalated[incident.fingerprint] = incident.root_service
+                detection_timing = {
+                    "trigger": trigger,
+                    "detection_ms": detection_ms,
+                    "dependency_correlation_ms": dependency_correlation_ms,
+                    "detection_cloud_requests": detection_cloud_requests,
+                }
 
-            if wait_for_workflow:
-                await _run_workflow()
-            else:
-                task = asyncio.create_task(_run_workflow())
-                self._active_tasks.add(task)
-                task.add_done_callback(self._active_tasks.discard)
+                async def _run_workflow() -> None:
+                    from backend.schemas import IncidentState
+
+                    final_state = await self.workflow.run(
+                        incident,
+                        detection_timing=detection_timing,
+                    )
+                    if final_state == IncidentState.ESCALATED:
+                        self._suppressed_escalated[incident.fingerprint] = incident.root_service
+
+                if wait_for_workflow:
+                    await _run_workflow()
+                else:
+                    task = asyncio.create_task(_run_workflow())
+                    self._active_tasks.add(task)
+                    task.add_done_callback(self._active_tasks.discard)
 
     async def _telemetry_loop(self) -> None:
         while self._running:
@@ -329,12 +460,30 @@ def create_app(
         plan, routing = controller.db.get_incident_plan_and_routing(incident_id)
         attempts = controller.db.list_attempts(incident_id)
         timeline = controller.db.get_events(after=0, incident_id=incident_id)
+        breakdown: Optional[dict[str, Any]] = None
+        post_status: Optional[str] = None
+        sustained_ms: Optional[float] = None
+        for ev in timeline:
+            if ev.type == "recovery_latency_breakdown" and isinstance(ev.detail, dict):
+                breakdown = dict(ev.detail)
+            elif ev.type == "post_recovery_monitoring" and isinstance(ev.detail, dict):
+                post_status = str(ev.detail.get("status") or "monitoring")
+            elif ev.type in {"post_recovery_confirmed", "post_recovery_relapse_detected"} and isinstance(ev.detail, dict):
+                post_status = str(ev.detail.get("status") or post_status)
+                if ev.detail.get("sustained_confirmation_ms") is not None:
+                    sustained_ms = float(ev.detail["sustained_confirmation_ms"])
+        if breakdown is not None:
+            if post_status is not None:
+                breakdown["post_recovery_status"] = post_status
+            if sustained_ms is not None:
+                breakdown["sustained_confirmation_ms"] = sustained_ms
         return IncidentDetailResponse(
             incident=inc,
             plan=plan,
             attempts=attempts,
             timeline=timeline,
             routing=routing,
+            latency_breakdown=breakdown,
         )
 
     @application.post(
@@ -386,8 +535,11 @@ def create_app(
         )
 
     @application.get("/api/events", response_model=EventsResponse)
-    async def get_events(after: int = Query(default=0, ge=0)) -> EventsResponse:
-        return EventsResponse(events=controller.db.get_events(after=after))
+    async def get_events(
+        after: int = Query(default=0, ge=0),
+        limit: Optional[int] = Query(default=None, ge=1, le=500),
+    ) -> EventsResponse:
+        return EventsResponse(events=controller.db.get_events(after=after, limit=limit))
 
     # ------------------------------------------------------------------
     # Additive Endpoints (Models, Memory, Benchmarks, Demo Faults, Settings)

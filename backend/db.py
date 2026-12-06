@@ -201,18 +201,34 @@ class OperationalDB:
             detail=json.loads(detail_str),
         )
 
-    def get_events(self, after: int = 0, incident_id: Optional[str] = None) -> list[EventRecord]:
+    def get_events(
+        self,
+        after: int = 0,
+        incident_id: Optional[str] = None,
+        limit: Optional[int] = None,
+    ) -> list[EventRecord]:
         with self._lock:
             if incident_id:
                 rows = self._conn.execute(
                     "SELECT seq, timestamp, incident_id, type, detail_json FROM events WHERE seq > ? AND incident_id = ? ORDER BY seq ASC",
                     (after, incident_id),
                 ).fetchall()
+            elif limit is not None and after == 0:
+                rows = list(
+                    reversed(
+                        self._conn.execute(
+                            "SELECT seq, timestamp, incident_id, type, detail_json FROM events ORDER BY seq DESC LIMIT ?",
+                            (limit,),
+                        ).fetchall()
+                    )
+                )
             else:
                 rows = self._conn.execute(
                     "SELECT seq, timestamp, incident_id, type, detail_json FROM events WHERE seq > ? ORDER BY seq ASC",
                     (after,),
                 ).fetchall()
+        if limit is not None and len(rows) > limit:
+            rows = rows[-limit:]
         return [
             EventRecord(
                 seq=int(r["seq"]),

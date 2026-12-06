@@ -284,6 +284,7 @@ class IncidentDetailResponse(BaseModel):
     attempts: list[AttemptRecord] = Field(default_factory=list)
     timeline: list[EventRecord] = Field(default_factory=list)
     routing: Optional[RoutingDecisionMetadata] = None
+    latency_breakdown: Optional[dict[str, Any]] = None
 
 
 class ApprovalRequest(BaseModel):

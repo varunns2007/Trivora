@@ -219,8 +219,15 @@ class IsolationForestSpecialist(BaseSpecialist):
         *,
         history: Optional[Sequence[Telemetry]] = None,
         baseline: Optional[HealthyBaseline] = None,
+        use_cloud: bool = True,
     ) -> dict[str, Any]:
-        return self.timed_call(self._analyze_impl, sample, history=history, baseline=baseline)
+        return self.timed_call(
+            self._analyze_impl,
+            sample,
+            history=history,
+            baseline=baseline,
+            use_cloud=use_cloud,
+        )
 
     def _analyze_impl(
         self,
@@ -228,6 +235,7 @@ class IsolationForestSpecialist(BaseSpecialist):
         *,
         history: Optional[Sequence[Telemetry]] = None,
         baseline: Optional[HealthyBaseline] = None,
+        use_cloud: bool = True,
     ) -> dict[str, Any]:
         if not self.info.ready:
             return {
@@ -258,7 +266,7 @@ class IsolationForestSpecialist(BaseSpecialist):
             vec = features_dict_to_vector(feat_dict)
             cloud_res = (
                 self.cloud_client.infer_anomaly(feat_dict)
-                if self.cloud_client is not None
+                if (use_cloud and self.cloud_client is not None)
                 else None
             )
             if cloud_res is not None and cloud_res.get("score") is not None:

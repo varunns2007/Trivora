@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import os
 import threading
+import time
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Optional
 
@@ -126,6 +127,7 @@ class InfraAdapter:
         self.control_token = os.getenv("APPROVAL_TOKEN", "").strip()
         self._local_executor = local_executor
         self._http_client = http_client
+        self._managed_http_client: Optional[httpx.AsyncClient] = None
 
         self._lock = threading.Lock()
         self._attempt_results: dict[str, dict[str, Any]] = {}
@@ -138,6 +140,25 @@ class InfraAdapter:
             for svc in ALLOWED_SERVICES
         }
         self._docker_client: Any = None
+        self._stats_cache: dict[str, tuple[float, Optional[float], Optional[float]]] = {}
+        self._stats_inflight: set[str] = set()
+        self._stats_ttl_seconds = float(os.getenv("DOCKER_STATS_CACHE_TTL_SECONDS", "4.0"))
+
+    def _get_http_client(self) -> tuple[httpx.AsyncClient, bool]:
+        """Return (client, should_close). Reuses a persistent pooled AsyncClient."""
+        if self._http_client is not None:
+            return self._http_client, False
+        if self._managed_http_client is None or self._managed_http_client.is_closed:
+            self._managed_http_client = httpx.AsyncClient(
+                timeout=httpx.Timeout(1.5, connect=0.6),
+                limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+            )
+        return self._managed_http_client, False
+
+    async def aclose(self) -> None:
+        if self._managed_http_client is not None and not self._managed_http_client.is_closed:
+            await self._managed_http_client.aclose()
+            self._managed_http_client = None
 
     def _get_docker_client(self) -> Any:
         if self._docker_client is not None:
@@ -185,23 +206,183 @@ class InfraAdapter:
         except Exception:
             return None, None
 
-    async def collect(self, service: str) -> dict[str, Any]:
-        """Collect raw telemetry dict from a single owned service."""
+    def _refresh_docker_stats_sync(self, service: str) -> None:
+        try:
+            cpu_pct, mem_mb = self._read_docker_stats(service)
+            with self._lock:
+                self._stats_cache[service] = (time.monotonic(), cpu_pct, mem_mb)
+        finally:
+            with self._lock:
+                self._stats_inflight.discard(service)
+
+    def _get_cached_docker_stats(self, service: str) -> tuple[Optional[float], Optional[float]]:
+        if self.infra_mode != "docker":
+            return None, None
+        now = time.monotonic()
+        with self._lock:
+            cached = self._stats_cache.get(service)
+            needs_refresh = cached is None or (now - cached[0]) >= self._stats_ttl_seconds
+            if needs_refresh and service not in self._stats_inflight:
+                self._stats_inflight.add(service)
+                t = threading.Thread(
+                    target=self._refresh_docker_stats_sync,
+                    args=(service,),
+                    daemon=True,
+                )
+                t.start()
+            if cached is not None:
+                return cached[1], cached[2]
+        return None, None
+
+    async def check_readiness(
+        self,
+        service: str,
+        expected_version: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Fast readiness check: verifies container running state + live HTTP /health + version."""
+        if service not in ALLOWED_SERVICES:
+            raise ValueError(f"Service '{service}' is not in allowlist {ALLOWED_SERVICES}")
+
+        container_running = True
+        docker_health: Optional[str] = None
+        if self.infra_mode == "docker":
+            def _inspect_container() -> tuple[bool, Optional[str]]:
+                client = self._get_docker_client()
+                if client is None:
+                    return True, None
+                try:
+                    c = client.containers.get(CONTAINER_NAME_MAP[service])
+                    c.reload()
+                    state = (c.attrs or {}).get("State", {})
+                    h_status = (state.get("Health") or {}).get("Status")
+                    return (c.status == "running"), h_status
+                except Exception:
+                    return False, None
+
+            container_running, docker_health = await asyncio.to_thread(_inspect_container)
+            if not container_running:
+                return {
+                    "ready": False,
+                    "container_running": False,
+                    "docker_health": docker_health,
+                    "health": "down",
+                    "version": None,
+                    "reason": f"Container {CONTAINER_NAME_MAP[service]} not running",
+                }
+            if docker_health == "unhealthy":
+                return {
+                    "ready": False,
+                    "container_running": True,
+                    "docker_health": docker_health,
+                    "health": "down",
+                    "version": None,
+                    "reason": f"Container {CONTAINER_NAME_MAP[service]} reported docker health=unhealthy",
+                }
+
+        client, own_client = self._get_http_client()
+        base_url = self.service_urls[service]
+        try:
+            resp = await client.get(f"{base_url}/health", timeout=0.8)
+            if resp.status_code != 200:
+                return {
+                    "ready": False,
+                    "container_running": container_running,
+                    "docker_health": docker_health,
+                    "health": "down",
+                    "version": None,
+                    "reason": f"/health returned HTTP {resp.status_code}",
+                }
+            data = resp.json()
+            ver = str(data.get("version") or "v1")
+            if expected_version is not None and ver != expected_version:
+                return {
+                    "ready": False,
+                    "container_running": container_running,
+                    "docker_health": docker_health,
+                    "health": "up",
+                    "version": ver,
+                    "reason": f"Expected version '{expected_version}', got '{ver}'",
+                }
+            return {
+                "ready": True,
+                "container_running": container_running,
+                "docker_health": docker_health,
+                "health": "up",
+                "version": ver,
+                "reason": "Container running and /health endpoint ready",
+            }
+        except Exception as exc:
+            return {
+                "ready": False,
+                "container_running": container_running,
+                "docker_health": docker_health,
+                "health": "down",
+                "version": None,
+                "reason": f"/health check error: {exc}",
+            }
+        finally:
+            if own_client:
+                await client.aclose()
+
+    def watch_docker_events(
+        self,
+        on_event: Callable[[dict[str, Any]], None],
+        stop_event: threading.Event,
+    ) -> None:
+        """Stream Docker container lifecycle events for owned services until stop_event is set."""
+        if self.infra_mode != "docker":
+            return
+        reverse_map = {v: k for k, v in CONTAINER_NAME_MAP.items()}
+        relevant_actions = {"stop", "die", "kill", "oom", "start", "restart"}
+        while not stop_event.is_set():
+            client = self._get_docker_client()
+            if client is None:
+                stop_event.wait(2.0)
+                continue
+            try:
+                stream = client.events(decode=True, filters={"type": "container"})
+                for ev in stream:
+                    if stop_event.is_set():
+                        break
+                    actor = ev.get("Actor") or {}
+                    attrs = actor.get("Attributes") or {}
+                    cname = attrs.get("name") or ""
+                    svc = reverse_map.get(cname)
+                    if not svc:
+                        continue
+                    action = str(ev.get("Action") or ev.get("status") or "")
+                    base_action = action.split(":", 1)[0]
+                    if base_action in relevant_actions or base_action == "health_status":
+                        on_event(
+                            {
+                                "service": svc,
+                                "container": cname,
+                                "action": action,
+                                "status": ev.get("status"),
+                                "timeNano": ev.get("timeNano"),
+                            }
+                        )
+            except Exception:
+                stop_event.wait(1.0)
+
+    async def collect(self, service: str, *, include_stats: bool = True) -> dict[str, Any]:
+        """Collect raw telemetry dict from a single owned service (<5ms using non-blocking stats cache)."""
         if service not in ALLOWED_SERVICES:
             raise ValueError(f"Service '{service}' is not in allowlist {ALLOWED_SERVICES}")
 
         base_url = self.service_urls[service]
         now_iso = utc_now_iso()
-        own_client = self._http_client is None
-        client = self._http_client or httpx.AsyncClient(timeout=1.5)
+        client, own_client = self._get_http_client()
 
         try:
-            health_resp = await client.get(f"{base_url}/health")
+            health_resp, metrics_resp = await asyncio.gather(
+                client.get(f"{base_url}/health"),
+                client.get(f"{base_url}/metrics"),
+            )
             if health_resp.status_code != 200:
                 raise httpx.HTTPError(f"Health HTTP {health_resp.status_code}")
             health_data = health_resp.json()
 
-            metrics_resp = await client.get(f"{base_url}/metrics")
             if metrics_resp.status_code != 200:
                 raise httpx.HTTPError(f"Metrics HTTP {metrics_resp.status_code}")
             metrics_data = metrics_resp.json()
@@ -223,7 +404,10 @@ class InfraAdapter:
                     depends_on=list(deps),
                 )
 
-            cpu_pct, mem_mb = await asyncio.to_thread(self._read_docker_stats, service)
+            if include_stats:
+                cpu_pct, mem_mb = self._get_cached_docker_stats(service)
+            else:
+                cpu_pct, mem_mb = None, None
             if cpu_pct is None:
                 cpu_pct = metrics_data.get("cpu_pct")
             if mem_mb is None:
@@ -275,13 +459,11 @@ class InfraAdapter:
     async def probe_work(self, path: str = "/work") -> tuple[bool, float, Optional[str]]:
         """Send a single live application probe to Gateway /work."""
         gateway_url = self.service_urls["gateway"]
-        own_client = self._http_client is None
-        client = self._http_client or httpx.AsyncClient(timeout=3.0)
-        import time
+        client, own_client = self._get_http_client()
 
         started = time.perf_counter()
         try:
-            resp = await client.get(f"{gateway_url}{path}")
+            resp = await client.get(f"{gateway_url}{path}", timeout=3.0)
             elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
             if 200 <= resp.status_code < 300:
                 return True, elapsed_ms, None
@@ -367,7 +549,7 @@ class InfraAdapter:
                 if container.status != "running":
                     container.start()
                     return {"ok": True, "detail": f"Started stopped container {container_name}"}
-                container.restart(timeout=10)
+                container.restart(timeout=3)
                 return {"ok": True, "detail": f"Restarted container {container_name}"}
 
             if action_type == ActionType.ROLLBACK.value:
@@ -391,14 +573,14 @@ class InfraAdapter:
         """Fallback HTTP control adapter for local non-Docker service testing."""
         base_url = self.service_urls[service]
         headers = {"x-control-token": self.control_token} if self.control_token else {}
-        own_client = self._http_client is None
-        client = self._http_client or httpx.AsyncClient(timeout=3.0)
+        client, own_client = self._get_http_client()
         try:
             if action_type == ActionType.RESTART.value:
                 resp = await client.post(
                     f"{base_url}/_control/fault",
                     json={"mode": "clear"},
                     headers=headers,
+                    timeout=3.0,
                 )
                 if resp.status_code == 200:
                     return {"ok": True, "detail": f"Cleared transient state on {service} via HTTP control"}

@@ -8,6 +8,7 @@ Intelligence allocation stages:
 
 from __future__ import annotations
 
+import asyncio
 import time
 from typing import Any, Optional
 
@@ -188,9 +189,9 @@ class ModelRouter:
                 return l2_plan, meta
 
         # ------------------------------------------------------------------
-        # Stage D1: Deterministic specialists (Release regression, hard outage)
+        # Stage D1: Deterministic specialists (confirmed outage, release regression)
         # ------------------------------------------------------------------
-        if not self._is_ambiguous_or_unfamiliar(incident):
+        if incident.symptom == "service_down" or not self._is_ambiguous_or_unfamiliar(incident):
             spec_plan = await self.local_specialist.diagnose(
                 incident,
                 {"history": history, "suppressed_actions": suppressed},
@@ -226,13 +227,17 @@ class ModelRouter:
                 return spec_plan, meta
 
         # ------------------------------------------------------------------
-        # Stage D2: Random Forest failure classification + reviewed runbook
+        # Stage D2: Random Forest failure classification + parallel Adaption prefetch
         # Abstains if features unavailable, score < threshold, or evidence conflicts
         # ------------------------------------------------------------------
         rf_res: Optional[dict[str, Any]] = None
+        prefetched_advisory: Optional[list[dict[str, Any]]] = None
         rf_spec = self.registry.get_specialist("random_forest_rca")
         if isinstance(rf_spec, RandomForestRCASpecialist) and rf_spec.info.ready:
-            rf_res = rf_spec.analyze(incident)
+            rf_res, prefetched_advisory = await asyncio.gather(
+                asyncio.to_thread(rf_spec.analyze, incident),
+                asyncio.to_thread(self.adaption_store.retrieve, incident),
+            )
             if rf_res.get("accepted") and rf_res.get("runbook"):
                 rb = rf_res["runbook"]
                 action_type = ActionType(rb["action_type"])
@@ -286,6 +291,7 @@ class ModelRouter:
             memory_tier=tier,
             random_forest_result=rf_res,
             allow_gemini=allow_gemini,
+            prefetched_advisory=prefetched_advisory,
         )
 
     async def _invoke_gemini_or_fallback(
@@ -298,6 +304,7 @@ class ModelRouter:
         memory_tier: str = "miss",
         random_forest_result: Optional[dict[str, Any]] = None,
         allow_gemini: bool = True,
+        prefetched_advisory: Optional[list[dict[str, Any]]] = None,
     ) -> tuple[Optional[Plan], RoutingDecisionMetadata]:
         quota_snap = (
             self.gemini.refresh_status()
@@ -317,8 +324,12 @@ class ModelRouter:
             if random_forest_result
             else None
         )
-        advisory_knowledge = self.adaption_store.retrieve(
-            incident, predicted_class=predicted_cls
+        advisory_knowledge = (
+            prefetched_advisory
+            if prefetched_advisory is not None and predicted_cls is None
+            else await asyncio.to_thread(
+                self.adaption_store.retrieve, incident, predicted_class=predicted_cls
+            )
         )
 
         gemini_invoked = False

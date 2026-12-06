@@ -158,13 +158,24 @@ class HierarchicalMemory:
         else:
             self.db.increment_counter("l1_misses", 1)
 
-        # L2 similarity lookup against compatible L3 knowledge
+        # L2 similarity lookup against context-compatible L3 knowledge
+        # Pre-filter compatible records BEFORE similarity ranking so incompatible
+        # high-cosine entries cannot shadow valid L2 matches.
         all_records = [
             rec
             for rec in self.db.list_knowledge(service=incident.root_service)
             if rec.get("last_outcome") != "failure" and int(rec.get("successes", 0)) >= 1
         ]
-        sim_res = self.similarity.analyze(incident, all_records)
+        compatible_records: list[dict[str, Any]] = []
+        rejected_records: list[tuple[dict[str, Any], str]] = []
+        for rec in all_records:
+            ok, val_reason = self.validate_context(rec, incident)
+            if ok:
+                compatible_records.append(rec)
+            else:
+                rejected_records.append((rec, val_reason))
+
+        sim_res = self.similarity.analyze(incident, compatible_records)
         if sim_res.get("matched") and sim_res.get("candidate") is not None:
             cand = sim_res["candidate"]
             ok, reason = self.validate_context(cand, incident)
@@ -189,6 +200,17 @@ class HierarchicalMemory:
                     "entry": cand,
                 }
             self._record_validation_audit(incident.id, "l2", False, reason, cand)
+        elif rejected_records:
+            # Preserve validation audit trail when an L3 candidate existed but was rejected
+            best_rej = self.similarity.analyze(incident, [r for r, _ in rejected_records])
+            cand_rej = best_rej.get("candidate")
+            if cand_rej is not None:
+                rej_reason = next(
+                    (rr for rec, rr in rejected_records if rec is cand_rej),
+                    "Context validation rejected candidate",
+                )
+                self._record_validation_audit(incident.id, "l2", False, rej_reason, cand_rej)
+                sim_res = {**sim_res, "score": best_rej.get("score"), "reason": rej_reason}
 
         self.db.increment_counter("l2_misses", 1)
         return {

@@ -28,7 +28,7 @@ export interface SentinelDataState {
   settings: SettingsResponse | null;
 }
 
-export function useSentinelData(pollMs = 2000) {
+export function useSentinelData(pollMs = 1000) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [state, setState] = useState<SentinelDataState>({
     connected: false,
@@ -53,7 +53,7 @@ export function useSentinelData(pollMs = 2000) {
           api.getServices(),
           api.getIncidents(),
           api.getStats(),
-          api.getEvents(0),
+          api.getEvents(0, 100),
           api.getModels(),
           api.getMemory(),
           api.getBenchmarks(),
@@ -97,13 +97,18 @@ export function useSentinelData(pollMs = 2000) {
     }
   }, [selectedId]);
 
+  const hasActiveIncident = state.incidents.some(
+    (i) => i.state !== "RESOLVED" && i.state !== "ESCALATED"
+  );
+  const effectivePollMs = hasActiveIncident ? Math.min(pollMs, 750) : pollMs;
+
   useEffect(() => {
     void refresh();
     const timer = window.setInterval(() => {
       void refresh();
-    }, pollMs);
+    }, effectivePollMs);
     return () => window.clearInterval(timer);
-  }, [refresh, pollMs]);
+  }, [refresh, effectivePollMs]);
 
   return {
     ...state,

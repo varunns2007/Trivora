@@ -118,12 +118,39 @@ export interface EventRecord {
   detail: Record<string, unknown>;
 }
 
+export interface RecoveryLatencyBreakdown {
+  trigger: string;
+  detection_ms: number;
+  dependency_correlation_ms: number;
+  memory_lookup_ms: number;
+  rca_ms: number;
+  policy_ms: number;
+  execution_ms: number;
+  readiness_ms: number;
+  probe_window_ms: number;
+  verification_ms: number;
+  persistence_ms: number;
+  service_restoration_ms: number;
+  total_recovery_ms: number;
+  intelligence_source: string;
+  memory_tier: string | null;
+  llm_calls: number;
+  llm_calls_avoided: number;
+  tokens_used: number;
+  cloud_inference_requests: number;
+  verification_profile: string;
+  extended_verification: boolean;
+  post_recovery_status: string;
+  sustained_confirmation_ms?: number | null;
+}
+
 export interface IncidentDetailResponse {
   incident: Incident;
   plan: Plan | null;
   attempts: AttemptRecord[];
   timeline: EventRecord[];
   routing: RoutingDecisionMetadata | null;
+  latency_breakdown?: RecoveryLatencyBreakdown | null;
 }
 
 export interface StatsResponse {
