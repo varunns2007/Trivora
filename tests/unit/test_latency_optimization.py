@@ -354,3 +354,98 @@ def test_api_exposes_latency_breakdown(tmp_path) -> None:
         assert lb["detection_ms"] == 18.5
         assert lb["verification_profile"] == "fast"
         assert lb["total_recovery_ms"] > 0.0
+
+
+def test_gateway_residual_historical_errors_ignored_when_recent_healthy() -> None:
+    """Historical 30s errors with healthy recent 6s traffic must not trigger false Gateway incident."""
+    from backend.detector import IncidentDetector
+    from backend.telemetry import TelemetryNormalizer
+
+    norm = TelemetryNormalizer()
+    det = IncidentDetector(normalizer=norm)
+    det.mark_downstream_recovered("orders", grace_seconds=12.0)
+
+    samples = [
+        norm.normalize(
+            {
+                "service": "gateway",
+                "version": "v1",
+                "depends_on": ["orders"],
+                "health": "up",
+                "requests": 100,
+                "rps": 3.3,
+                "p95_ms": 254.0,
+                "error_rate": 0.279,
+                "recent_requests": 12,
+                "recent_p95_ms": 35.0,
+                "recent_error_rate": 0.0,
+                "log_signatures": ["downstream_orders_5xx", "downstream_orders_unreachable"],
+                "recent_log_signatures": [],
+                "consecutive_ok": 12,
+            }
+        ),
+        norm.normalize(
+            {
+                "service": "orders",
+                "version": "v1",
+                "depends_on": ["inventory"],
+                "health": "up",
+                "requests": 12,
+                "rps": 4.0,
+                "p95_ms": 22.0,
+                "error_rate": 0.0,
+                "recent_requests": 12,
+                "recent_p95_ms": 22.0,
+                "recent_error_rate": 0.0,
+                "log_signatures": [],
+                "recent_log_signatures": [],
+                "consecutive_ok": 12,
+            }
+        ),
+        norm.normalize(
+            {
+                "service": "inventory",
+                "version": "v1",
+                "depends_on": [],
+                "health": "up",
+                "requests": 100,
+                "rps": 3.3,
+                "p95_ms": 12.0,
+                "error_rate": 0.0,
+                "recent_requests": 12,
+                "recent_p95_ms": 12.0,
+                "recent_error_rate": 0.0,
+                "log_signatures": [],
+                "recent_log_signatures": [],
+                "consecutive_ok": 12,
+            }
+        ),
+    ]
+    assert samples[0].current_health_status == "healthy"
+    assert det.detect(samples) is None
+
+
+def test_auth_verify_and_demo_readiness_endpoints(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("APPROVAL_TOKEN", "test-secret-token-123")
+    infra = _LatencyTestInfra()
+    app = create_app(
+        db_path=str(tmp_path / "readiness.db"),
+        adapter=infra,
+        verifier=IndependentVerifier(infra, grace_seconds=0.05, collect_window_seconds=0.05),
+        enable_background=False,
+    )
+    with TestClient(app) as client:
+        assert client.get("/api/auth/verify").status_code == 403
+        assert client.get("/api/auth/verify", headers={"X-Approval-Token": "wrong"}).status_code == 403
+        ok_resp = client.get("/api/auth/verify", headers={"X-Approval-Token": "test-secret-token-123"})
+        assert ok_resp.status_code == 200
+        assert ok_resp.json() == {"authorized": True}
+
+        r_unauth = client.get("/api/demo/readiness").json()
+        assert r_unauth["operator_authorized"] is False
+        assert r_unauth["all_containers_running"] is True
+        assert r_unauth["fresh_probe_ok"] is True
+
+        r_auth = client.get("/api/demo/readiness", headers={"X-Approval-Token": "test-secret-token-123"}).json()
+        assert r_auth["operator_authorized"] is True
+        assert r_auth["overall_ready"] is True

@@ -105,6 +105,13 @@ class Telemetry(BaseModel):
     memory_mb: Optional[float] = Field(default=None, ge=0.0)
     log_signatures: list[str] = Field(default_factory=list)
     stale_metadata: bool = Field(default=False, exclude=True)
+    recent_window_seconds: int = Field(default=6, ge=1)
+    recent_requests: int = Field(default=0, ge=0)
+    recent_p95_ms: Optional[float] = Field(default=None, ge=0.0)
+    recent_error_rate: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    recent_log_signatures: list[str] = Field(default_factory=list)
+    consecutive_ok: int = Field(default=0, ge=0)
+    current_health_status: Literal["healthy", "degraded", "down"] = "healthy"
 
     @field_validator("timestamp")
     @classmethod

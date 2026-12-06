@@ -88,17 +88,21 @@ class StatisticalAnomalyDetector(BaseSpecialist):
             else:
                 self._down_streaks[svc] = 0
 
-            # Rule 2: Error rate > 0.10 with at least 10 requests
+            # Rule 2: Error rate > 0.10 (prefer fresh recent 6s window when traffic is flowing
+            # so historical 30s rolling errors don't trigger false incidents after recovery)
+            use_recent_err = sample.recent_requests >= 4 and sample.recent_error_rate is not None
+            eval_err_rate = sample.recent_error_rate if use_recent_err else sample.error_rate
+            eval_reqs = sample.recent_requests if use_recent_err else sample.requests
             if (
                 sample.health == "up"
-                and sample.requests >= self.min_requests
-                and sample.error_rate is not None
-                and sample.error_rate > self.error_rate_threshold
+                and (use_recent_err or sample.requests >= self.min_requests)
+                and eval_err_rate is not None
+                and eval_err_rate > self.error_rate_threshold
             ):
                 if symptom is None:
                     symptom = "error_spike"
                 reasons.append(
-                    f"{svc} error_rate={sample.error_rate:.2f} over {sample.requests} requests (> {self.error_rate_threshold:.2f})"
+                    f"{svc} error_rate={eval_err_rate:.2f} over {eval_reqs} requests (> {self.error_rate_threshold:.2f})"
                 )
 
             # Rule 3: Latency > max(400ms, baseline median + 4 MAD) for 3 consecutive samples
@@ -108,13 +112,15 @@ class StatisticalAnomalyDetector(BaseSpecialist):
             if p95_med is not None:
                 threshold_ms = max(self.latency_floor_ms, p95_med + self.mad_multiplier * p95_mad)
 
-            if sample.health == "up" and sample.p95_ms is not None and sample.p95_ms > threshold_ms:
+            use_recent_p95 = sample.recent_requests >= 4 and sample.recent_p95_ms is not None
+            eval_p95_ms = sample.recent_p95_ms if use_recent_p95 else sample.p95_ms
+            if sample.health == "up" and eval_p95_ms is not None and eval_p95_ms > threshold_ms:
                 self._latency_streaks[svc] += 1
                 if self._latency_streaks[svc] >= self.consecutive_latency_threshold:
                     if symptom is None:
                         symptom = "latency_spike"
                     reasons.append(
-                        f"{svc} p95_ms={sample.p95_ms:.1f}ms exceeded {threshold_ms:.1f}ms for {self._latency_streaks[svc]} samples"
+                        f"{svc} p95_ms={eval_p95_ms:.1f}ms exceeded {threshold_ms:.1f}ms for {self._latency_streaks[svc]} samples"
                     )
             elif sample.health == "up":
                 self._latency_streaks[svc] = 0

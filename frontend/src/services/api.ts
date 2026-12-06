@@ -14,13 +14,22 @@ import type {
 const TOKEN_STORAGE_KEY = "sentinelloop_approval_token";
 
 export function getStoredToken(): string {
-  return sessionStorage.getItem(TOKEN_STORAGE_KEY) || "";
+  const fromLocal = localStorage.getItem(TOKEN_STORAGE_KEY);
+  if (fromLocal) return fromLocal;
+  const legacy = sessionStorage.getItem(TOKEN_STORAGE_KEY) || "";
+  if (legacy) {
+    localStorage.setItem(TOKEN_STORAGE_KEY, legacy);
+  }
+  return legacy;
 }
 
 export function setStoredToken(token: string): void {
-  if (token.trim()) {
-    sessionStorage.setItem(TOKEN_STORAGE_KEY, token.trim());
+  const clean = token.trim();
+  if (clean) {
+    localStorage.setItem(TOKEN_STORAGE_KEY, clean);
+    sessionStorage.setItem(TOKEN_STORAGE_KEY, clean);
   } else {
+    localStorage.removeItem(TOKEN_STORAGE_KEY);
     sessionStorage.removeItem(TOKEN_STORAGE_KEY);
   }
 }
@@ -49,6 +58,26 @@ function authHeaders(): Record<string, string> {
   return headers;
 }
 
+export interface DemoReadinessResponse {
+  overall_ready: boolean;
+  containers: Record<string, boolean>;
+  all_containers_running: boolean;
+  fresh_probe_ok: boolean;
+  fresh_probe_latency_ms: number;
+  fresh_probe_error: string | null;
+  active_incidents: number;
+  cooldowns: Record<string, number>;
+  max_cooldown_remaining_s: number;
+  operator_authorized: boolean;
+  l1_socket_failure_ready: boolean;
+  l1_cached_action: { type?: string; service?: string; target_version?: string | null } | null;
+  l1_cached_root_cause: string | null;
+  cloud_ml_connected: boolean;
+  gemini_available: boolean;
+  gemini_status: string | null;
+  blockers: string[];
+}
+
 export const api = {
   getHealth: () => fetchJson<{ status: string }>("/api/health"),
   getServices: () => fetchJson<{ services: Telemetry[] }>("/api/services"),
@@ -63,6 +92,16 @@ export const api = {
   getBenchmarks: () => fetchJson<BenchmarkResponse>("/api/benchmarks"),
   getSettings: () => fetchJson<SettingsResponse>("/api/settings"),
 
+  verifyAuth: () =>
+    fetchJson<{ authorized: boolean }>("/api/auth/verify", {
+      headers: authHeaders(),
+    }),
+
+  getDemoReadiness: () =>
+    fetchJson<DemoReadinessResponse>("/api/demo/readiness", {
+      headers: authHeaders(),
+    }),
+
   submitApproval: (incidentId: string, attemptId: string, decision: "approve" | "deny") =>
     fetchJson<{ incident_id: string; attempt_id: string; decision: string; state: string }>(
       `/api/incidents/${encodeURIComponent(incidentId)}/approval`,
@@ -73,13 +112,17 @@ export const api = {
       }
     ),
 
-  injectFault: (service: ServiceId, mode: string) =>
+  injectFault: (
+    service: ServiceId,
+    mode: string,
+    options?: { delay_ms?: number; error_rate?: number; log_signature?: string }
+  ) =>
     fetchJson<{ ok: boolean; service: ServiceId; mode: string; detail: string }>(
       "/api/demo/faults",
       {
         method: "POST",
         headers: authHeaders(),
-        body: JSON.stringify({ service, mode }),
+        body: JSON.stringify({ service, mode, ...(options || {}) }),
       }
     ),
 

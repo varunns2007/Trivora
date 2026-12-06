@@ -186,7 +186,7 @@ export function AIIntelligence({ models, selectedDetail, onRefresh }: Props) {
               />
               <MiniStat
                 label="Blocked Until"
-                value={blockedUntil ? blockedUntil.slice(0, 19) + "Z" : "Active"}
+                value={blockedUntil ? blockedUntil.slice(0, 19) + "Z" : "None"}
               />
             </div>
             {geminiModel.last_error && (

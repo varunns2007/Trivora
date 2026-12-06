@@ -1,20 +1,24 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   Activity,
+  AlertTriangle,
   Brain,
   CheckCircle2,
   Clock,
   Database,
   Flame,
+  Lock,
   RotateCcw,
   ShieldCheck,
+  Unlock,
   Zap,
 } from "lucide-react";
-import { api, getStoredToken, setStoredToken } from "../services/api";
+import { api, getStoredToken, setStoredToken, type DemoReadinessResponse } from "../services/api";
 import type {
   EventRecord,
   Incident,
   IncidentDetailResponse,
+  IncidentState,
   ServiceId,
   StatsResponse,
   Telemetry,
@@ -101,7 +105,60 @@ function formatEventDetail(ev: EventRecord): string {
       d.reason ? ` · ${String(d.reason)}` : ""
     }${d.window_seconds ? ` (${String(d.window_seconds)}s window)` : ""}`;
   }
+  if (ev.type === "gateway_reassessed") {
+    return `Gateway reassessed: ${d.probes_passed ?? 0}/${d.total_probes ?? 3} probes OK (recent=${
+      d.recent_error_rate !== null && d.recent_error_rate !== undefined
+        ? `${(Number(d.recent_error_rate) * 100).toFixed(1)}%`
+        : "—"
+    }, hist=${
+      d.historical_error_rate !== null && d.historical_error_rate !== undefined
+        ? `${(Number(d.historical_error_rate) * 100).toFixed(1)}%`
+        : "—"
+    })`;
+  }
   return typeof d.message === "string" ? d.message : JSON.stringify(d);
+}
+
+type ScenarioKey = "s1_outage" | "s2_socket" | "s3_unfamiliar" | "s4_bad_deploy";
+
+interface ScenarioRunState {
+  key: ScenarioKey;
+  targetService: ServiceId;
+  injectedAtMs: number;
+  knownIds: string[];
+  incidentId: string | null;
+  status:
+    | "Ready"
+    | "Injecting"
+    | "Detecting"
+    | "Diagnosing"
+    | "Recovering"
+    | "Verifying"
+    | "Awaiting Approval"
+    | "Resolved"
+    | "Escalated";
+  finalDurationMs: number | null;
+}
+
+function mapIncidentStateToLabel(state: IncidentState): ScenarioRunState["status"] {
+  switch (state) {
+    case "DETECTED":
+      return "Detecting";
+    case "INVESTIGATING":
+      return "Diagnosing";
+    case "AWAITING_APPROVAL":
+      return "Awaiting Approval";
+    case "EXECUTING":
+      return "Recovering";
+    case "VERIFYING":
+      return "Verifying";
+    case "RESOLVED":
+      return "Resolved";
+    case "ESCALATED":
+    case "RECOVERY_FAILED":
+    default:
+      return "Escalated";
+  }
 }
 
 export function CommandCenter({
@@ -115,12 +172,124 @@ export function CommandCenter({
 }: Props) {
   const [faultBusy, setFaultBusy] = useState(false);
   const [faultMsg, setFaultMsg] = useState<string | null>(null);
+  const [faultIsError, setFaultIsError] = useState(false);
   const [tokenInput, setTokenInput] = useState(() => getStoredToken());
-  const [hasToken, setHasToken] = useState(() => Boolean(getStoredToken()));
+  const [authStatus, setAuthStatus] = useState<"checking" | "authorized" | "unauthorized">("checking");
+  const [authBusy, setAuthBusy] = useState(false);
+  const [readiness, setReadiness] = useState<DemoReadinessResponse | null>(null);
+  const [activeScenario, setActiveScenario] = useState<ScenarioRunState | null>(null);
+  const [scenarioDetail, setScenarioDetail] = useState<IncidentDetailResponse | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [eventFilter, setEventFilter] = useState<"all" | "selected">("all");
+
+  // Validate operator token against backend and refresh demo readiness
+  useEffect(() => {
+    let cancelled = false;
+    const checkReadiness = async () => {
+      try {
+        const r = await api.getDemoReadiness();
+        if (!cancelled) {
+          setReadiness(r);
+          setAuthStatus(r.operator_authorized ? "authorized" : "unauthorized");
+        }
+      } catch {
+        // Ignore transient readiness errors during controller restart
+      }
+    };
+    void checkReadiness();
+    const t = window.setInterval(() => {
+      void checkReadiness();
+    }, 1500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(t);
+    };
+  }, [incidents.length]);
+
+  // Live timer for an active demo scenario
+  useEffect(() => {
+    if (
+      !activeScenario ||
+      activeScenario.status === "Resolved" ||
+      activeScenario.status === "Escalated" ||
+      activeScenario.status === "Ready"
+    ) {
+      return;
+    }
+    const timer = window.setInterval(() => setNowMs(Date.now()), 100);
+    return () => window.clearInterval(timer);
+  }, [activeScenario]);
+
+  // Correlate active scenario to real backend incident & detail
+  useEffect(() => {
+    if (!activeScenario) return;
+    let incId = activeScenario.incidentId;
+    if (!incId) {
+      const match = incidents.find(
+        (i) =>
+          !activeScenario.knownIds.includes(i.id) &&
+          i.root_service === activeScenario.targetService
+      );
+      if (match) {
+        incId = match.id;
+      }
+    }
+    if (!incId) return;
+
+    const matchedInc = incidents.find((i) => i.id === incId);
+    if (matchedInc) {
+      const mapped = mapIncidentStateToLabel(matchedInc.state);
+      const isTerminal = mapped === "Resolved" || mapped === "Escalated";
+      if (
+        activeScenario.incidentId !== incId ||
+        activeScenario.status !== mapped ||
+        (isTerminal && activeScenario.finalDurationMs === null)
+      ) {
+        setActiveScenario((prev) =>
+          prev
+            ? {
+                ...prev,
+                incidentId: incId,
+                status: mapped,
+                finalDurationMs:
+                  isTerminal && prev.finalDurationMs === null
+                    ? Date.now() - prev.injectedAtMs
+                    : prev.finalDurationMs,
+              }
+            : null
+        );
+      }
+    }
+
+    let cancelled = false;
+    void api
+      .getIncidentDetail(incId)
+      .then((det) => {
+        if (!cancelled) {
+          setScenarioDetail(det);
+          if (
+            det.latency_breakdown?.total_recovery_ms &&
+            (det.incident.state === "RESOLVED" || det.incident.state === "ESCALATED")
+          ) {
+            setActiveScenario((prev) =>
+              prev && prev.incidentId === incId
+                ? { ...prev, finalDurationMs: Date.now() - prev.injectedAtMs }
+                : prev
+            );
+          }
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeScenario, incidents]);
 
   const activeIncident =
     incidents.find((i) => i.state !== "RESOLVED" && i.state !== "ESCALATED") || null;
+
+  const latestEscalated =
+    incidents[0]?.state === "ESCALATED" ? incidents[0] : null;
 
   const pendingAttempt =
     selectedDetail?.attempts.find((a) => a.approval === "pending") || null;
@@ -138,21 +307,115 @@ export function CommandCenter({
       ? `${(stats.verified_success_rate * 100).toFixed(0)}%`
       : "—";
 
-  const triggerFault = async (service: ServiceId, mode: string) => {
+  const handleSaveToken = async () => {
+    const clean = tokenInput.trim();
+    if (!clean) {
+      setStoredToken("");
+      setAuthStatus("unauthorized");
+      setFaultIsError(true);
+      setFaultMsg("Enter the APPROVAL_TOKEN from your .env file before saving.");
+      return;
+    }
+    setAuthBusy(true);
+    setFaultMsg(null);
+    setFaultIsError(false);
+    setStoredToken(clean);
+    try {
+      await api.verifyAuth();
+      setAuthStatus("authorized");
+      setFaultIsError(false);
+      setFaultMsg("Operator token verified and saved for this browser origin.");
+      const r = await api.getDemoReadiness();
+      setReadiness(r);
+    } catch (err) {
+      setStoredToken("");
+      setAuthStatus("unauthorized");
+      setFaultIsError(true);
+      const msg = err instanceof Error ? err.message : "Authorization failed";
+      setFaultMsg(`Authentication rejected (HTTP 403): ${msg}`);
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleClearToken = async () => {
+    setStoredToken("");
+    setTokenInput("");
+    setAuthStatus("unauthorized");
+    setFaultIsError(false);
+    setFaultMsg("Operator token cleared from browser storage.");
+    try {
+      setReadiness(await api.getDemoReadiness());
+    } catch {
+      // ignore
+    }
+  };
+
+  const triggerScenario = async (
+    key: ScenarioKey,
+    service: ServiceId,
+    mode: string,
+    options?: { delay_ms?: number; error_rate?: number; log_signature?: string }
+  ) => {
     setFaultBusy(true);
     setFaultMsg(null);
+    setFaultIsError(false);
+    const knownIds = incidents.map((i) => i.id);
+    const startedAt = Date.now();
+    setNowMs(startedAt);
+    setScenarioDetail(null);
+    setActiveScenario({
+      key,
+      targetService: service,
+      injectedAtMs: startedAt,
+      knownIds,
+      incidentId: null,
+      status: "Injecting",
+      finalDurationMs: null,
+    });
     try {
-      const res = await api.injectFault(service, mode);
+      const res = await api.injectFault(service, mode, options);
       setFaultMsg(res.detail);
+      setActiveScenario((prev) =>
+        prev ? { ...prev, status: "Detecting" } : null
+      );
       onRefresh();
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Fault action failed";
+      const isAuthErr = msg.toLowerCase().includes("token") || msg.includes("403") || msg.includes("401");
+      if (isAuthErr) {
+        setAuthStatus("unauthorized");
+      }
+      setFaultIsError(true);
       setFaultMsg(
-        msg.toLowerCase().includes("token") || msg.includes("403")
-          ? `${msg} — Enter APPROVAL_TOKEN above (or in Settings) to trigger demo faults.`
+        isAuthErr
+          ? `Unauthorized (HTTP 403): ${msg} — Paste a valid APPROVAL_TOKEN above and click Save.`
           : msg
       );
-      setHasToken(Boolean(getStoredToken()));
+      setActiveScenario(null);
+    } finally {
+      setFaultBusy(false);
+    }
+  };
+
+  const resetAllServices = async () => {
+    setFaultBusy(true);
+    setFaultMsg(null);
+    setFaultIsError(false);
+    try {
+      await api.injectFault("inventory", "clear");
+      await api.injectFault("orders", "clear");
+      await api.injectFault("gateway", "clear");
+      setActiveScenario(null);
+      setScenarioDetail(null);
+      setFaultMsg("All demo services reset cleanly to healthy baseline (v1).");
+      onRefresh();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Reset failed";
+      const isAuthErr = msg.toLowerCase().includes("token") || msg.includes("403") || msg.includes("401");
+      if (isAuthErr) setAuthStatus("unauthorized");
+      setFaultIsError(true);
+      setFaultMsg(msg);
     } finally {
       setFaultBusy(false);
     }
@@ -160,6 +423,90 @@ export function CommandCenter({
 
   return (
     <div className="space-y-6">
+      {latestEscalated && (
+        <div className="rounded-xl bg-rose-500/10 border border-rose-500/40 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 text-xs text-rose-200">
+            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+            <span>
+              <strong>Escalated Incident Requires Attention:</strong>{" "}
+              <span className="font-mono">{latestEscalated.id.slice(0, 8)}</span> (
+              {latestEscalated.root_service} · {latestEscalated.symptom}). Negative memory or policy safeguards blocked repeat automation.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate("incidents")}
+            className="text-xs font-semibold text-rose-300 hover:text-rose-200"
+          >
+            Inspect Timeline →
+          </button>
+        </div>
+      )}
+
+      {/* Demo Readiness Indicator */}
+      <div className="rounded-xl bg-[#0b1220] border border-slate-800 px-4 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+          <span className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
+            <ShieldCheck className="w-4 h-4 text-cyan-400" />
+            Demo Readiness Checks
+          </span>
+          <span
+            className={`text-[11px] px-2 py-0.5 rounded font-medium border ${
+              readiness?.overall_ready
+                ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+                : "bg-amber-500/15 text-amber-300 border-amber-500/30"
+            }`}
+          >
+            {readiness?.overall_ready ? "All Scenarios Ready" : readiness?.blockers?.[0] || "Checking readiness..."}
+          </span>
+        </div>
+        <div className="flex flex-wrap gap-2 text-[11px]">
+          <ReadinessBadge
+            ok={Boolean(readiness?.all_containers_running)}
+            label={`Containers ${readiness ? Object.values(readiness.containers).filter(Boolean).length : 0}/3 Up`}
+          />
+          <ReadinessBadge
+            ok={Boolean(readiness?.fresh_probe_ok)}
+            label={
+              readiness?.fresh_probe_ok
+                ? `Live /work Probe ${readiness.fresh_probe_latency_ms.toFixed(0)}ms`
+                : "Live Probe Failing"
+            }
+          />
+          <ReadinessBadge
+            ok={(readiness?.active_incidents ?? 0) === 0}
+            label={`Active Conflicts: ${readiness?.active_incidents ?? 0}`}
+          />
+          <ReadinessBadge
+            ok={(readiness?.max_cooldown_remaining_s ?? 0) === 0}
+            label={
+              (readiness?.max_cooldown_remaining_s ?? 0) > 0
+                ? `Cooldown ${readiness?.max_cooldown_remaining_s.toFixed(0)}s`
+                : "Cooldown Ready"
+            }
+          />
+          <ReadinessBadge
+            ok={authStatus === "authorized"}
+            label={authStatus === "authorized" ? "Operator Authorized" : "Operator Unauthorized"}
+          />
+          <ReadinessBadge
+            ok={Boolean(readiness?.l1_socket_failure_ready)}
+            label={readiness?.l1_socket_failure_ready ? "L1 Cache Warm (Orders)" : "L1 Cold (Scen. 2 Builds)"}
+            advisory
+          />
+          <ReadinessBadge
+            ok={Boolean(readiness?.cloud_ml_connected)}
+            label={readiness?.cloud_ml_connected ? "Render ML Connected" : "Render ML Local Fallback"}
+            advisory
+          />
+          <ReadinessBadge
+            ok={Boolean(readiness?.gemini_available)}
+            label={readiness?.gemini_available ? "Gemini Available" : `Gemini (${readiness?.gemini_status || "Fallback"})`}
+            advisory
+          />
+        </div>
+      </div>
+
       {/* KPI Row */}
       <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-6 gap-3">
         <KpiCard
@@ -388,97 +735,222 @@ export function CommandCenter({
 
         {/* Controlled Fault Injection Panel */}
         <div className="rounded-xl bg-[#0b1220] border border-slate-800 p-5 space-y-3">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <h2 className="text-sm font-semibold text-slate-100 flex items-center gap-2">
               <Zap className="w-4 h-4 text-amber-400" />
               Demo Fault Controls
             </h2>
-            <span className="text-[10px] uppercase tracking-wider text-slate-500">
-              Owned Services
+            <span
+              className={`inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded border ${
+                authStatus === "authorized"
+                  ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+                  : "bg-amber-500/15 text-amber-300 border-amber-500/30"
+              }`}
+            >
+              {authStatus === "authorized" ? (
+                <>
+                  <Unlock className="w-3 h-3" /> Authorized
+                </>
+              ) : (
+                <>
+                  <Lock className="w-3 h-3" /> Unauthorized
+                </>
+              )}
             </span>
           </div>
-          <p className="text-xs text-slate-400">
-            Trigger controlled demo scenarios. Ambiguous/Latency/v2 faults build and hit L1/L2 cache; Outage runs deterministic recovery (unknown traffic blocks blind cache).
-          </p>
 
-          {!hasToken && (
-            <div className="rounded-lg bg-amber-500/10 border border-amber-500/30 p-2.5 space-y-2">
-              <div className="text-[11px] text-amber-200 font-medium">
-                Operator Token required to inject demo faults or approve rollbacks:
-              </div>
-              <div className="flex gap-1.5">
-                <input
-                  type="password"
-                  value={tokenInput}
-                  onChange={(e) => setTokenInput(e.target.value)}
-                  placeholder="Paste APPROVAL_TOKEN..."
-                  className="flex-1 min-w-0 rounded bg-[#060b14] border border-slate-700 px-2 py-1 text-[11px] text-slate-100 focus:outline-none focus:border-cyan-500"
+          {/* Operator Token Validation Bar */}
+          <div className="rounded-lg bg-[#060b14] border border-slate-800 p-2.5 space-y-1.5">
+            <div className="flex items-center justify-between text-[11px] text-slate-400">
+              <span>Operator Token (.env APPROVAL_TOKEN)</span>
+              {authStatus === "authorized" && (
+                <button
+                  type="button"
+                  onClick={() => void handleClearToken()}
+                  className="text-rose-300 hover:text-rose-200 underline"
+                >
+                  Clear Token
+                </button>
+              )}
+            </div>
+            <div className="flex gap-1.5">
+              <input
+                type="password"
+                value={tokenInput}
+                onChange={(e) => setTokenInput(e.target.value)}
+                placeholder={
+                  authStatus === "authorized"
+                    ? "Authorized token saved (paste to replace)"
+                    : "Paste APPROVAL_TOKEN..."
+                }
+                className="flex-1 min-w-0 rounded bg-[#0b1220] border border-slate-700 px-2 py-1 text-[11px] text-slate-100 focus:outline-none focus:border-cyan-500"
+              />
+              <button
+                type="button"
+                disabled={authBusy}
+                onClick={() => void handleSaveToken()}
+                className="px-2.5 py-1 rounded bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-[11px] font-semibold text-white shrink-0"
+              >
+                {authBusy ? "Checking..." : "Save"}
+              </button>
+            </div>
+            <p className="text-[10px] text-slate-500 leading-snug">
+              Stored in local browser storage per origin for local demo controls; validated via <code className="text-slate-400">/api/auth/verify</code>.
+            </p>
+          </div>
+
+          {(() => {
+            const scenarioActive = Boolean(activeIncident);
+            const invCooldown = readiness?.cooldowns?.inventory ?? 0;
+            const ordCooldown = readiness?.cooldowns?.orders ?? 0;
+            const disabledBase = faultBusy || authStatus !== "authorized" || scenarioActive;
+            const l1Action = readiness?.l1_cached_action;
+
+            return (
+              <div className="grid grid-cols-1 gap-2">
+                <ScenarioButton
+                  title="Scenario 1 — Live Container Outage"
+                  subtitle="Stop Inventory via Docker adapter · Event-driven deterministic restart"
+                  disabled={disabledBase || invCooldown > 0 || !readiness?.containers?.inventory}
+                  cooldownSec={invCooldown}
+                  active={activeScenario?.key === "s1_outage"}
+                  onClick={() => void triggerScenario("s1_outage", "inventory", "outage")}
+                />
+                <ScenarioButton
+                  title="Scenario 2 — Repeated Orders Socket Failure"
+                  subtitle={
+                    readiness?.l1_socket_failure_ready && l1Action?.type
+                      ? `Cached: ${l1Action.type}(${l1Action.service}) · ${(readiness.l1_cached_root_cause || "").slice(0, 48)}`
+                      : "Reproducible Orders socket_failure · Builds & reuses L1/L2 cache"
+                  }
+                  disabled={disabledBase || ordCooldown > 0 || !readiness?.containers?.orders}
+                  cooldownSec={ordCooldown}
+                  active={activeScenario?.key === "s2_socket"}
+                  onClick={() =>
+                    void triggerScenario("s2_socket", "orders", "socket_failure", {
+                      error_rate: 0.95,
+                      log_signature: "socket_connection_failed",
+                    })
+                  }
+                />
+                <ScenarioButton
+                  title="Scenario 3 — Unfamiliar Infrastructure Failure"
+                  subtitle="Inject novel fault · RF abstention -> Gemini Flash + Adaption"
+                  disabled={disabledBase || ordCooldown > 0 || !readiness?.containers?.orders}
+                  cooldownSec={ordCooldown}
+                  active={activeScenario?.key === "s3_unfamiliar"}
+                  onClick={() =>
+                    void triggerScenario("s3_unfamiliar", "orders", "ambiguous_fault", {
+                      delay_ms: 250,
+                      error_rate: 0.95,
+                      log_signature: `unfamiliar_demo_${Math.floor(Date.now() / 1000)}`,
+                    })
+                  }
+                />
+                <ScenarioButton
+                  title="Scenario 4 — Faulty Deployment"
+                  subtitle="Deploy Orders v2 · Human-approved rollback & version check"
+                  disabled={disabledBase || ordCooldown > 0 || !readiness?.containers?.orders}
+                  cooldownSec={ordCooldown}
+                  active={activeScenario?.key === "s4_bad_deploy"}
+                  onClick={() => void triggerScenario("s4_bad_deploy", "orders", "bad_deploy_v2")}
                 />
                 <button
                   type="button"
-                  onClick={() => {
-                    setStoredToken(tokenInput);
-                    setHasToken(Boolean(getStoredToken()));
-                    setFaultMsg(getStoredToken() ? "Operator token saved." : "Token cleared.");
-                  }}
-                  className="px-2.5 py-1 rounded bg-cyan-600 hover:bg-cyan-500 text-[11px] font-semibold text-white shrink-0"
+                  disabled={faultBusy || authStatus !== "authorized"}
+                  onClick={() => void resetAllServices()}
+                  className="w-full flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-cyan-600/20 hover:bg-cyan-600/30 disabled:opacity-50 border border-cyan-500/40 text-cyan-200 transition-colors"
                 >
-                  Save
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  Reset All Demo Services
                 </button>
+              </div>
+            );
+          })()}
+
+          {activeScenario && (
+            <div className="rounded-lg bg-[#060b14] border border-cyan-500/30 p-3 space-y-2 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-cyan-300">
+                  Live Scenario Telemetry
+                </span>
+                <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-200 font-semibold text-[11px]">
+                  {activeScenario.status}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+                <div>
+                  <span className="text-slate-500">Elapsed Timer:</span>{" "}
+                  <span className="font-mono text-emerald-300">
+                    {(
+                      (activeScenario.finalDurationMs !== null
+                        ? activeScenario.finalDurationMs
+                        : Math.max(0, nowMs - activeScenario.injectedAtMs)) / 1000
+                    ).toFixed(1)}
+                    s
+                  </span>
+                </div>
+                <div>
+                  <span className="text-slate-500">Incident:</span>{" "}
+                  <span className="font-mono text-slate-200">
+                    {activeScenario.incidentId ? `#${activeScenario.incidentId.slice(0, 8)}` : "Pending"}
+                  </span>
+                </div>
+                <div className="col-span-2 truncate">
+                  <span className="text-slate-500">Source:</span>{" "}
+                  <span className="font-mono text-purple-300">
+                    {scenarioDetail?.routing?.selected_model || "Pending"}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-slate-500">Action:</span>{" "}
+                  <span className="font-mono text-slate-200">
+                    {scenarioDetail?.plan
+                      ? `${scenarioDetail.plan.action.type}(${scenarioDetail.plan.action.service}${
+                          scenarioDetail.plan.action.target_version
+                            ? `→${scenarioDetail.plan.action.target_version}`
+                            : ""
+                        })`
+                      : "—"}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-slate-500">Probes:</span>{" "}
+                  <span className="font-mono text-slate-200">
+                    {(() => {
+                      const samples = scenarioDetail?.attempts?.[0]?.verification?.samples;
+                      if (!samples) return "0/6";
+                      const passed = samples.filter((s) => s.ok).length;
+                      return `${passed}/${samples.length}`;
+                    })()}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-slate-500">LLM Calls:</span>{" "}
+                  <span className="font-mono text-slate-200">
+                    {scenarioDetail?.routing?.llm_used ? 1 : 0}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-slate-500">Controller Total:</span>{" "}
+                  <span className="font-mono text-cyan-300">
+                    {scenarioDetail?.latency_breakdown?.total_recovery_ms
+                      ? `${(scenarioDetail.latency_breakdown.total_recovery_ms / 1000).toFixed(2)}s`
+                      : "—"}
+                  </span>
+                </div>
               </div>
             </div>
           )}
 
-          <div className="grid grid-cols-1 gap-2">
-            <button
-              type="button"
-              disabled={faultBusy}
-              onClick={() => void triggerFault("inventory", "outage")}
-              className="w-full text-left px-3 py-2 rounded-lg text-xs font-medium bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 transition-colors"
-            >
-              Scenario 1: Stop Inventory (Outage)
-            </button>
-            <button
-              type="button"
-              disabled={faultBusy}
-              onClick={() => void triggerFault("orders", "ambiguous_fault")}
-              className="w-full text-left px-3 py-2 rounded-lg text-xs font-medium bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 transition-colors"
-            >
-              Scenario 2/3: Inject Ambiguous Orders Fault
-            </button>
-            <button
-              type="button"
-              disabled={faultBusy}
-              onClick={() => void triggerFault("orders", "latency_spike")}
-              className="w-full text-left px-3 py-2 rounded-lg text-xs font-medium bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 transition-colors"
-            >
-              Inject Orders Latency Spike
-            </button>
-            <button
-              type="button"
-              disabled={faultBusy}
-              onClick={() => void triggerFault("orders", "bad_deploy_v2")}
-              className="w-full text-left px-3 py-2 rounded-lg text-xs font-medium bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 transition-colors"
-            >
-              Scenario 5: Deploy Faulty Orders v2
-            </button>
-            <button
-              type="button"
-              disabled={faultBusy}
-              onClick={async () => {
-                await triggerFault("inventory", "clear");
-                await triggerFault("orders", "clear");
-                await triggerFault("gateway", "clear");
-              }}
-              className="w-full flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-cyan-600/20 hover:bg-cyan-600/30 border border-cyan-500/40 text-cyan-200 transition-colors"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              Reset All Demo Services
-            </button>
-          </div>
-
           {faultMsg && (
-            <div className="text-xs rounded-lg bg-[#060b14] border border-slate-800 p-2.5 text-slate-300">
+            <div
+              className={`text-xs rounded-lg p-2.5 border ${
+                faultIsError
+                  ? "bg-rose-500/10 border-rose-500/30 text-rose-200"
+                  : "bg-[#060b14] border-slate-800 text-slate-300"
+              }`}
+            >
               {faultMsg}
             </div>
           )}
@@ -589,5 +1061,59 @@ function KpiCard({
       <div className={`text-lg font-bold mt-1.5 ${accent}`}>{value}</div>
       <div className="text-[11px] text-slate-500 mt-0.5 truncate">{sub}</div>
     </div>
+  );
+}
+
+function ReadinessBadge({
+  ok,
+  label,
+  advisory = false,
+}: {
+  ok: boolean;
+  label: string;
+  advisory?: boolean;
+}) {
+  const cls = ok
+    ? "bg-emerald-500/10 text-emerald-300 border-emerald-500/30"
+    : advisory
+    ? "bg-slate-800/80 text-slate-300 border-slate-700"
+    : "bg-amber-500/10 text-amber-300 border-amber-500/30";
+  return <span className={`px-2 py-0.5 rounded border font-medium ${cls}`}>{label}</span>;
+}
+
+function ScenarioButton({
+  title,
+  subtitle,
+  disabled,
+  cooldownSec,
+  active,
+  onClick,
+}: {
+  title: string;
+  subtitle: string;
+  disabled: boolean;
+  cooldownSec: number;
+  active: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      disabled={disabled}
+      onClick={onClick}
+      className={`w-full text-left px-3 py-2 rounded-lg border transition-colors ${
+        active
+          ? "bg-cyan-500/15 border-cyan-500/50 text-cyan-100"
+          : "bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-200 disabled:opacity-50 disabled:hover:bg-slate-900"
+      }`}
+    >
+      <div className="flex items-center justify-between gap-2 text-xs font-medium">
+        <span>{title}</span>
+        {cooldownSec > 0 && (
+          <span className="text-[10px] font-mono text-amber-300">Cooldown {cooldownSec.toFixed(0)}s</span>
+        )}
+      </div>
+      <div className="text-[10px] text-slate-400 truncate mt-0.5">{subtitle}</div>
+    </button>
   );
 }

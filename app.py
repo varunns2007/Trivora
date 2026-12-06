@@ -43,6 +43,8 @@ VERSION = os.getenv("VERSION", "v1").strip()
 CONFIG_REVISION = os.getenv("CONFIG_REVISION", "demo-1").strip()
 DOWNSTREAM = os.getenv("DOWNSTREAM", "").strip()
 WINDOW_SECONDS = int(os.getenv("WINDOW_SECONDS", "30"))
+RECENT_WINDOW_SECONDS = int(os.getenv("RECENT_WINDOW_SECONDS", "6"))
+LOG_SIGNATURE_TTL_SECONDS = int(os.getenv("LOG_SIGNATURE_TTL_SECONDS", "10"))
 DEMO_MODE = os.getenv("DEMO_MODE", "true").lower() == "true"
 CONTROL_TOKEN = os.getenv("APPROVAL_TOKEN", "").strip()
 
@@ -151,9 +153,10 @@ def _record_sample(latency_ms: float, ok: bool, signature: Optional[str] = None)
 
 def _prune_locked(now: float) -> None:
     cutoff = now - WINDOW_SECONDS
+    sig_cutoff = now - LOG_SIGNATURE_TTL_SECONDS
     while _samples and _samples[0].ts < cutoff:
         _samples.popleft()
-    while _log_signatures and _log_signatures[0][0] < cutoff:
+    while _log_signatures and _log_signatures[0][0] < sig_cutoff:
         _log_signatures.popleft()
 
 
@@ -387,10 +390,12 @@ async def work(response: Response) -> dict[str, Any]:
 @app.get("/metrics")
 async def metrics() -> dict[str, Any]:
     now = time.time()
+    recent_cutoff = now - RECENT_WINDOW_SECONDS
     with _lock:
         _prune_locked(now)
         window_samples = list(_samples)
         sigs = sorted({s for _, s in _log_signatures})
+        recent_sigs = sorted({s for ts, s in _log_signatures if ts >= recent_cutoff})
 
     count = len(window_samples)
     if count == 0:
@@ -404,6 +409,24 @@ async def metrics() -> dict[str, Any]:
         p95_ms = _percentile(latencies, 95.0)
         error_rate = round(errors / float(count), 4)
 
+    recent_samples = [s for s in window_samples if s.ts >= recent_cutoff]
+    recent_count = len(recent_samples)
+    if recent_count == 0:
+        recent_p95_ms: Optional[float] = None
+        recent_error_rate: Optional[float] = None
+    else:
+        recent_latencies = [s.latency_ms for s in recent_samples]
+        recent_errors = sum(1 for s in recent_samples if not s.ok)
+        recent_p95_ms = _percentile(recent_latencies, 95.0)
+        recent_error_rate = round(recent_errors / float(recent_count), 4)
+
+    consecutive_ok = 0
+    for s in reversed(window_samples):
+        if s.ok:
+            consecutive_ok += 1
+        else:
+            break
+
     return {
         "service": SERVICE,
         "version": VERSION,
@@ -414,6 +437,12 @@ async def metrics() -> dict[str, Any]:
         "rps": rps,
         "p95_ms": p95_ms,
         "error_rate": error_rate,
+        "recent_window_seconds": RECENT_WINDOW_SECONDS,
+        "recent_requests": recent_count,
+        "recent_p95_ms": recent_p95_ms,
+        "recent_error_rate": recent_error_rate,
+        "recent_log_signatures": recent_sigs,
+        "consecutive_ok": consecutive_ok,
         "cpu_pct": _process_cpu_pct(),
         "memory_mb": _process_memory_mb(),
         "log_signatures": sigs,

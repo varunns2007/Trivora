@@ -165,6 +165,8 @@ class SentinelController:
         self._running = False
         self._last_healthy_at: dict[str, str] = {}
         self._suppressed_escalated: dict[str, str] = {}
+        self._suppressed_until: dict[str, float] = {}
+        self._cooldown_escalated_fps: set[str] = set()
 
     def startup(self) -> None:
         reconciled = self.db.reconcile_interrupted_executions()
@@ -286,6 +288,34 @@ class SentinelController:
         self.cloud_ml.close()
         self.db.close()
 
+    async def _reassess_upstream_gateway(self, trigger_incident_id: str) -> None:
+        """Immediately reassess Gateway using fresh /work probes after downstream recovery."""
+        try:
+            probe_results = [await self.adapter.probe_work("/work") for _ in range(3)]
+            passed = sum(1 for ok, _, _ in probe_results if ok)
+            gw_tel = await self._collect_service("gateway", include_stats=False)
+            all_ok = passed == 3 and gw_tel.get("health") == "up"
+            self.db.add_event(
+                trigger_incident_id,
+                "gateway_reassessed",
+                {
+                    "ok": all_ok,
+                    "probes_passed": passed,
+                    "total_probes": 3,
+                    "gateway_health": gw_tel.get("health"),
+                    "recent_error_rate": gw_tel.get("recent_error_rate"),
+                    "historical_error_rate": gw_tel.get("error_rate"),
+                },
+            )
+            if not all_ok and not self._poll_lock.locked():
+                await self.poll_once()
+        except Exception as exc:
+            self.db.add_event(
+                trigger_incident_id,
+                "gateway_reassessed",
+                {"ok": False, "error": str(exc)},
+            )
+
     async def poll_once(
         self,
         *,
@@ -328,19 +358,36 @@ class SentinelController:
             )
 
             for s in samples:
-                if s.service not in self.detector.last_anomalous_services and s.health == "up":
+                if (
+                    s.service not in self.detector.last_anomalous_services
+                    and s.health == "up"
+                    and s.current_health_status == "healthy"
+                ):
                     self._last_healthy_at[s.service] = s.timestamp
                     for fp, fp_svc in list(self._suppressed_escalated.items()):
                         if fp_svc == s.service:
                             self._suppressed_escalated.pop(fp, None)
+                            self._suppressed_until.pop(fp, None)
+                            self._cooldown_escalated_fps.discard(fp)
 
             if incident is not None:
                 escalation_cooldown = float(os.getenv("ESCALATION_SUPPRESSION_SECONDS", "60.0"))
                 since_healthy = self._last_healthy_at.get(incident.root_service)
-                if incident.fingerprint in self._suppressed_escalated or self.db.has_recent_escalated_fingerprint(
-                    incident.fingerprint,
-                    cooldown_seconds=escalation_cooldown,
-                    since_iso=since_healthy,
+                now_mono = time.monotonic()
+                if incident.fingerprint in self._suppressed_escalated:
+                    exp = self._suppressed_until.get(incident.fingerprint)
+                    if exp is not None and now_mono >= exp:
+                        self._suppressed_escalated.pop(incident.fingerprint, None)
+                        self._suppressed_until.pop(incident.fingerprint, None)
+                    else:
+                        return
+                elif (
+                    incident.fingerprint not in self._cooldown_escalated_fps
+                    and self.db.has_recent_escalated_fingerprint(
+                        incident.fingerprint,
+                        cooldown_seconds=escalation_cooldown,
+                        since_iso=since_healthy,
+                    )
                 ):
                     return
 
@@ -358,8 +405,27 @@ class SentinelController:
                         incident,
                         detection_timing=detection_timing,
                     )
-                    if final_state == IncidentState.ESCALATED:
+                    if final_state == IncidentState.RESOLVED:
+                        self._cooldown_escalated_fps.discard(incident.fingerprint)
+                        if incident.root_service in {"inventory", "orders"}:
+                            self.detector.mark_downstream_recovered(
+                                incident.root_service, grace_seconds=12.0
+                            )
+                            await self._reassess_upstream_gateway(incident.id)
+                    elif final_state == IncidentState.ESCALATED:
                         self._suppressed_escalated[incident.fingerprint] = incident.root_service
+                        events = self.db.get_events(after=0, incident_id=incident.id)
+                        last_det = str(events[-1].detail) if events else ""
+                        if "cooldown active" in last_det.lower():
+                            rem = self.policy.cooldown_remaining(incident.root_service)
+                            wait_s = min(max(rem + 1.5, 2.0), escalation_cooldown)
+                            self._suppressed_until[incident.fingerprint] = time.monotonic() + wait_s
+                            self._cooldown_escalated_fps.add(incident.fingerprint)
+                        else:
+                            self._suppressed_until[incident.fingerprint] = (
+                                time.monotonic() + escalation_cooldown
+                            )
+                            self._cooldown_escalated_fps.discard(incident.fingerprint)
 
                 if wait_for_workflow:
                     await _run_workflow()
@@ -513,7 +579,7 @@ def create_app(
     async def get_stats() -> StatsResponse:
         summary = controller.db.summary_stats()
         latest_svcs = controller.normalizer.latest_all()
-        healthy_count = sum(1 for s in latest_svcs if s.health == "up" and (s.error_rate or 0.0) <= 0.10)
+        healthy_count = sum(1 for s in latest_svcs if s.current_health_status == "healthy")
         unhealthy_count = len(latest_svcs) - healthy_count
         return StatsResponse(
             l1_hits=summary.get("l1_hits", 0),
@@ -647,6 +713,102 @@ def create_app(
         for row in result["rows"]:
             controller.db.insert_benchmark(row)
         return result
+
+    @application.get("/api/auth/verify", dependencies=[Depends(_require_auth)])
+    async def verify_auth() -> dict[str, bool]:
+        return {"authorized": True}
+
+    @application.get("/api/demo/readiness")
+    async def get_demo_readiness(
+        authorization: Optional[str] = Header(default=None),
+        x_approval_token: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        expected = os.getenv("APPROVAL_TOKEN", "change-me-local-dev-token").strip()
+        candidate = ""
+        if authorization and authorization.lower().startswith("bearer "):
+            candidate = authorization[7:].strip()
+        elif x_approval_token:
+            candidate = x_approval_token.strip()
+        operator_authorized = bool(expected and candidate and hmac.compare_digest(candidate, expected))
+
+        readiness_list, probe_res = await asyncio.gather(
+            asyncio.gather(*(controller.adapter.check_readiness(svc) for svc in ALLOWED_SERVICES)),
+            controller.adapter.probe_work("/work"),
+        )
+        containers: dict[str, bool] = {}
+        for svc, info in zip(ALLOWED_SERVICES, readiness_list):
+            containers[svc] = bool(info.get("container_running") and info.get("health") == "up")
+        all_containers_running = all(containers.values())
+
+        probe_ok, probe_lat_ms, probe_err = probe_res
+        summary = controller.db.summary_stats()
+        active_incidents = int(summary.get("active_incidents", 0))
+        cooldowns = controller.policy.all_cooldowns()
+        max_cooldown_s = max(cooldowns.values()) if cooldowns else 0.0
+
+        mem_snap = controller.memory.snapshot()
+        l1_orders_entry = next(
+            (
+                e
+                for e in (mem_snap.get("l1_entries") or [])
+                if e.get("service") == "orders" and e.get("symptom") == "error_spike"
+            ),
+            None,
+        )
+        l1_orders_socket = next(
+            (
+                e
+                for e in (mem_snap.get("l1_entries") or [])
+                if e.get("service") == "orders"
+                and e.get("symptom") == "error_spike"
+                and "socket_connection_failed" in ((e.get("plan") or {}).get("root_cause", "") or str(e.get("log_signatures", [])))
+            ),
+            l1_orders_entry,
+        )
+        cloud_snap = controller.cloud_ml.snapshot()
+        gemini_snap = controller.router.gemini.refresh_status()
+
+        blockers: list[str] = []
+        if not operator_authorized:
+            blockers.append("Operator authorization token missing or invalid")
+        if not all_containers_running:
+            down = [s for s, up in containers.items() if not up]
+            blockers.append(f"Service container(s) not ready: {', '.join(down)}")
+        if not probe_ok:
+            blockers.append(f"Fresh /work probe failed ({probe_err})")
+        if active_incidents > 0:
+            blockers.append(f"{active_incidents} active incident(s) currently running")
+        if max_cooldown_s > 0.0:
+            busy = [f"{s} ({v}s)" for s, v in cooldowns.items() if v > 0]
+            blockers.append(f"Recovery cooldown active: {', '.join(busy)}")
+
+        return {
+            "overall_ready": len(blockers) == 0,
+            "containers": containers,
+            "all_containers_running": all_containers_running,
+            "fresh_probe_ok": probe_ok,
+            "fresh_probe_latency_ms": probe_lat_ms,
+            "fresh_probe_error": probe_err,
+            "active_incidents": active_incidents,
+            "cooldowns": cooldowns,
+            "max_cooldown_remaining_s": max_cooldown_s,
+            "operator_authorized": operator_authorized,
+            "l1_socket_failure_ready": l1_orders_socket is not None,
+            "l1_cached_action": (
+                ((l1_orders_socket.get("plan") or {}).get("action") or {})
+                if l1_orders_socket
+                else None
+            ),
+            "l1_cached_root_cause": (
+                (l1_orders_socket.get("plan") or {}).get("root_cause")
+                if l1_orders_socket
+                else None
+            ),
+            "cloud_ml_connected": bool(cloud_snap.get("connected")),
+            "gemini_available": bool(gemini_snap.get("available")),
+            "gemini_status": gemini_snap.get("status"),
+            "blockers": blockers,
+        }
 
     @application.post(
         "/api/demo/faults",

@@ -29,6 +29,13 @@ export interface Telemetry {
   cpu_pct: number | null;
   memory_mb: number | null;
   log_signatures: string[];
+  recent_window_seconds?: number;
+  recent_requests?: number;
+  recent_p95_ms?: number | null;
+  recent_error_rate?: number | null;
+  recent_log_signatures?: string[];
+  consecutive_ok?: number;
+  current_health_status?: "healthy" | "degraded" | "down";
 }
 
 export interface EvidenceItem {

@@ -103,11 +103,36 @@ class TelemetryNormalizer:
         memory_mb = raw.get("memory_mb")
 
         # Master Spec Rule: no traffic => null latency/error rate
+        recent_requests = int(raw.get("recent_requests") or 0)
+        recent_p95_ms = raw.get("recent_p95_ms")
+        recent_error_rate = raw.get("recent_error_rate")
         if requests == 0 or health == "down":
             p95_ms = None
             error_rate = None
+        if recent_requests == 0 or health == "down":
+            recent_p95_ms = None
+            recent_error_rate = None
 
         sigs = sorted({str(s).strip() for s in (raw.get("log_signatures") or []) if str(s).strip()})
+        recent_sigs = sorted({str(s).strip() for s in (raw.get("recent_log_signatures") or []) if str(s).strip()})
+        consecutive_ok = int(raw.get("consecutive_ok") or 0)
+
+        p95_val = float(p95_ms) if p95_ms is not None else None
+        err_val = float(error_rate) if error_rate is not None else None
+        rec_p95_val = float(recent_p95_ms) if recent_p95_ms is not None else None
+        rec_err_val = float(recent_error_rate) if recent_error_rate is not None else None
+
+        if health == "down":
+            current_status = "down"
+        elif recent_requests >= 3:
+            if (rec_err_val or 0.0) > 0.10 or (rec_p95_val or 0.0) > 400.0:
+                current_status = "degraded"
+            else:
+                current_status = "healthy"
+        elif (err_val or 0.0) > 0.10 or (p95_val or 0.0) > 400.0:
+            current_status = "degraded"
+        else:
+            current_status = "healthy"
 
         sample = Telemetry(
             schema_version=str(raw.get("schema_version") or SCHEMA_VERSION),
@@ -120,12 +145,19 @@ class TelemetryNormalizer:
             window_seconds=int(raw.get("window_seconds") or 30),
             requests=requests,
             rps=float(rps) if rps is not None else None,
-            p95_ms=float(p95_ms) if p95_ms is not None else None,
-            error_rate=float(error_rate) if error_rate is not None else None,
+            p95_ms=p95_val,
+            error_rate=err_val,
             cpu_pct=float(cpu_pct) if cpu_pct is not None else None,
             memory_mb=float(memory_mb) if memory_mb is not None else None,
             log_signatures=sigs,
             stale_metadata=stale,
+            recent_window_seconds=int(raw.get("recent_window_seconds") or 6),
+            recent_requests=recent_requests,
+            recent_p95_ms=rec_p95_val,
+            recent_error_rate=rec_err_val,
+            recent_log_signatures=recent_sigs,
+            consecutive_ok=consecutive_ok,
+            current_health_status=current_status,  # type: ignore[arg-type]
         )
 
         with self._lock:
@@ -133,11 +165,13 @@ class TelemetryNormalizer:
             self._history[svc].append(sample)
             # Only update healthy baseline when service is up, low error, low latency,
             # and (once warmed up) free from sudden resource spikes/leaks.
+            eval_err = rec_err_val if recent_requests >= 3 and rec_err_val is not None else err_val
+            eval_p95 = rec_p95_val if recent_requests >= 3 and rec_p95_val is not None else p95_val
             if (
                 not active_incident
                 and sample.health == "up"
-                and (sample.error_rate is None or sample.error_rate <= 0.05)
-                and (sample.p95_ms is None or sample.p95_ms <= 350.0)
+                and (eval_err is None or eval_err <= 0.05)
+                and (eval_p95 is None or eval_p95 <= 350.0)
             ):
                 if sample.rps is not None and sample.requests > 0:
                     self._healthy_rps[svc].append(sample.rps)

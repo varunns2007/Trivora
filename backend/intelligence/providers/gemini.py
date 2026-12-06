@@ -152,7 +152,7 @@ class GeminiProvider(IntelligenceProvider):
     ) -> None:
         self.api_key = api_key if api_key is not None else os.getenv("GEMINI_API_KEY", "").strip()
         self.model_name = model_name or os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
-        self.timeout_seconds = timeout_seconds or float(os.getenv("GEMINI_TIMEOUT_SECONDS", "6.0"))
+        self.timeout_seconds = timeout_seconds or float(os.getenv("GEMINI_TIMEOUT_SECONDS", "12.0"))
         self._transport = transport
         self._client: Any = None
         self._state_loader = state_loader
@@ -218,6 +218,10 @@ class GeminiProvider(IntelligenceProvider):
         self.last_error = saved.get("last_error")
         self.last_error_code = saved.get("last_error_code")
         self.last_checked_at = saved.get("last_checked_at")
+        # Clear transient non-breaker deadline error after restart/reload so stale errors don't stick forever
+        if self.breaker_status == "available" and isinstance(self.last_error, str) and self.last_error.startswith("Gemini deadline exceeded"):
+            self.last_error = None
+            self.last_error_code = None
         self.info.last_error = self.last_error
 
     def _persist_state(self) -> None:

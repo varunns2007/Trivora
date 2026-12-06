@@ -26,7 +26,19 @@ export function TopologyView({ services, activeIncident, compact = false }: Prop
         const s = byId[svcId];
         const isRoot = root === svcId;
         const isAffected = affected.has(svcId);
-        const isDown = s?.health === "down" || (s?.error_rate !== null && (s?.error_rate ?? 0) > 0.1);
+        const isDown =
+          s?.current_health_status
+            ? s.current_health_status !== "healthy"
+            : s?.health === "down" || (s?.error_rate !== null && (s?.error_rate ?? 0) > 0.1);
+        const recentErr =
+          s?.recent_requests && s.recent_requests > 0 && s.recent_error_rate !== undefined
+            ? s.recent_error_rate
+            : s?.error_rate;
+        const activeSigs =
+          s?.recent_requests && s.recent_requests > 0
+            ? s.recent_log_signatures || []
+            : s?.log_signatures || [];
+        const residualSigs = (s?.log_signatures || []).filter((sig) => !activeSigs.includes(sig));
 
         const borderClass = isRoot
           ? "border-rose-500/60 shadow-[0_0_20px_rgba(244,63,94,0.12)]"
@@ -77,15 +89,18 @@ export function TopologyView({ services, activeIncident, compact = false }: Prop
                   </div>
                 </div>
                 <div className="rounded-lg bg-[#060b14] p-2 border border-slate-800/70">
-                  <div className="text-slate-500">Errors</div>
+                  <div className="text-slate-500">Errors (6s / 30s)</div>
                   <div
                     className={`font-mono mt-0.5 ${
-                      (s?.error_rate ?? 0) > 0.1 ? "text-rose-300" : "text-slate-200"
+                      (recentErr ?? 0) > 0.1 ? "text-rose-300" : "text-slate-200"
                     }`}
                   >
-                    {s?.error_rate !== null && s?.error_rate !== undefined
-                      ? `${(s.error_rate * 100).toFixed(1)}%`
+                    {recentErr !== null && recentErr !== undefined
+                      ? `${(recentErr * 100).toFixed(1)}%`
                       : "—"}
+                    <span className="text-[10px] text-slate-500 ml-1">
+                      / {s?.error_rate !== null && s?.error_rate !== undefined ? `${(s.error_rate * 100).toFixed(0)}%` : "—"}
+                    </span>
                   </div>
                 </div>
               </div>
@@ -111,14 +126,23 @@ export function TopologyView({ services, activeIncident, compact = false }: Prop
                 </div>
               )}
 
-              {s?.log_signatures && s.log_signatures.length > 0 && (
+              {(activeSigs.length > 0 || residualSigs.length > 0) && (
                 <div className="mt-2 flex flex-wrap gap-1">
-                  {s.log_signatures.map((sig) => (
+                  {activeSigs.map((sig) => (
                     <span
                       key={sig}
                       className="text-[11px] font-mono px-1.5 py-0.5 rounded bg-rose-500/10 text-rose-300 border border-rose-500/20"
                     >
                       {sig}
+                    </span>
+                  ))}
+                  {residualSigs.map((sig) => (
+                    <span
+                      key={`res-${sig}`}
+                      title="Historical signature from earlier in the 30s window; fresh traffic is healthy"
+                      className="text-[11px] font-mono px-1.5 py-0.5 rounded bg-slate-800/80 text-slate-400 border border-slate-700"
+                    >
+                      {sig} (residual)
                     </span>
                   ))}
                 </div>

@@ -46,6 +46,11 @@ class IncidentDetector:
         self.last_anomalous_services: set[str] = set()
         self._last_cloud_if_ts: dict[str, float] = {}
         self._cloud_if_interval = float(os.getenv("CLOUD_IF_POLL_INTERVAL_SECONDS", "3.0"))
+        self._downstream_recovery_grace_until: dict[str, float] = {}
+
+    def mark_downstream_recovered(self, service: str, grace_seconds: float = 12.0) -> None:
+        """Record temporary grace window so upstream residual 30s downstream_* errors are ignored."""
+        self._downstream_recovery_grace_until[service] = time.monotonic() + grace_seconds
 
     def detect(
         self,
@@ -90,6 +95,23 @@ class IncidentDetector:
         stat_result = self.statistical.analyze(samples, baselines_by_service)
         anomalies: dict[str, dict[str, Any]] = dict(stat_result.get("anomalies") or {})
 
+        # Ignore residual downstream_* errors on upstream services right after a dependency recovers
+        # when the upstream service's fresh recent window shows healthy traffic.
+        now_grace = time.monotonic()
+        for svc, info in list(anomalies.items()):
+            svc_sample = latest_by_service.get(svc)
+            if not svc_sample or svc_sample.health != "up":
+                continue
+            if svc_sample.recent_requests >= 3 and (svc_sample.recent_error_rate or 0.0) <= 0.10:
+                sigs_cur = set(svc_sample.recent_log_signatures or svc_sample.log_signatures)
+                only_downstream_sigs = bool(sigs_cur) and all(s.startswith("downstream_") for s in sigs_cur)
+                dep_in_grace = any(
+                    now_grace < self._downstream_recovery_grace_until.get(dep, 0.0)
+                    for dep in svc_sample.depends_on
+                )
+                if only_downstream_sigs or dep_in_grace:
+                    anomalies.pop(svc, None)
+
         # Corroborate single-probe downstream outage when an upstream dependent is already failing
         if anomalies:
             for svc, info in list(anomalies.items()):
@@ -123,9 +145,19 @@ class IncidentDetector:
                 mem_spike = base_obj.mem_median_mb is not None and (
                     sample.memory_mb or 0.0
                 ) > max(base_obj.mem_median_mb * 1.4, base_obj.mem_median_mb + 30.0)
+                eval_err_deg = (
+                    sample.recent_error_rate
+                    if sample.recent_requests >= 4 and sample.recent_error_rate is not None
+                    else sample.error_rate
+                )
+                eval_p95_deg = (
+                    sample.recent_p95_ms
+                    if sample.recent_requests >= 4 and sample.recent_p95_ms is not None
+                    else sample.p95_ms
+                )
                 service_degraded = (
-                    (sample.error_rate or 0.0) > 0.05
-                    or (sample.p95_ms or 0.0) > 300.0
+                    (eval_err_deg or 0.0) > 0.05
+                    or (eval_p95_deg or 0.0) > 300.0
                     or cpu_spike
                     or mem_spike
                 )
@@ -190,8 +222,13 @@ class IncidentDetector:
             ev_kind = "health" if symptom == "service_down" else "metric"
             _add_ev(ev_kind, reason)
 
-        if root_sample.log_signatures:
-            _add_ev("log", f"{root_service} log_signatures={root_sample.log_signatures}")
+        active_sigs = (
+            root_sample.recent_log_signatures
+            if (root_sample.recent_requests >= 4 and root_sample.recent_log_signatures)
+            else root_sample.log_signatures
+        )
+        if active_sigs:
+            _add_ev("log", f"{root_service} log_signatures={active_sigs}")
 
         if root_sample.version != "v1":
             _add_ev("deployment", f"{root_service} running version={root_sample.version}")
@@ -226,7 +263,7 @@ class IncidentDetector:
             version=root_sample.version,
             config_revision=root_sample.config_revision,
             symptom=symptom,
-            log_signatures=root_sample.log_signatures,
+            log_signatures=active_sigs,
             dependency_health=dep_health,
             traffic_band=traffic_band,
         )
@@ -246,7 +283,7 @@ class IncidentDetector:
             context=IncidentContext(
                 dependency_health=dep_health,
                 traffic_band=traffic_band,
-                log_signatures=list(root_sample.log_signatures),
+                log_signatures=list(active_sigs),
                 feature_vector=vec,
                 feature_mask=mask,
                 window_features=window_feats,

@@ -58,6 +58,17 @@ class SafetyPolicy:
     def record_execution(self, service: str) -> None:
         self._last_action_ts[service] = time.monotonic()
 
+    def cooldown_remaining(self, service: str) -> float:
+        """Return remaining per-service cooldown seconds (0.0 if ready)."""
+        last_ts = self._last_action_ts.get(service)
+        if last_ts is None:
+            return 0.0
+        return round(max(0.0, self.cooldown_seconds - (time.monotonic() - last_ts)), 1)
+
+    def all_cooldowns(self) -> dict[str, float]:
+        """Return remaining cooldown seconds for every allowlisted service."""
+        return {svc: self.cooldown_remaining(svc) for svc in ALLOWED_SERVICES}
+
     @staticmethod
     def action_signature(action: ActionSpec) -> str:
         return f"{action.type.value}:{action.service}:{action.target_version or ''}"
