@@ -47,8 +47,8 @@ class LocalSpecialistProvider(IntelligenceProvider):
         evidence_ids = [ev.id for ev in incident.evidence]
         suppressed: set[str] = set(context.get("suppressed_actions") or [])
 
-        # 2. Clear container outage -> start/restart stopped service
-        if incident.symptom == "service_down" and "restart" not in suppressed:
+        # 2. Clear container outage -> start/restart stopped service regardless of stale negative history
+        if incident.symptom == "service_down":
             return Plan(
                 incident_id=incident.id,
                 root_cause=f"Service {incident.root_service} health probes failed (container stopped or unresponsive)",

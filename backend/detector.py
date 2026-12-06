@@ -139,8 +139,11 @@ class IncidentDetector:
         if not root_service:
             return None
 
-        # Deduplicate by root service while an incident is active
-        if root_service in active_roots:
+        # Deduplicate by root service while an incident is active, and pause upstream
+        # dependents while a downstream dependency recovery/verification is already active.
+        if root_service in active_roots or self._depends_on_active_root(
+            root_service, latest_by_service, active_roots
+        ):
             return None
 
         root_sample = latest_by_service[root_service]
@@ -223,3 +226,28 @@ class IncidentDetector:
                 isolation_forest=iso_by_service.get(root_service),
             ),
         )
+
+    @staticmethod
+    def _depends_on_active_root(
+        service: str,
+        latest_by_service: dict[str, Telemetry],
+        active_roots: set[str],
+    ) -> bool:
+        if not active_roots:
+            return False
+        visited: set[str] = set()
+        stack = (
+            list(latest_by_service[service].depends_on)
+            if service in latest_by_service
+            else []
+        )
+        while stack:
+            dep = stack.pop()
+            if dep in visited:
+                continue
+            visited.add(dep)
+            if dep in active_roots:
+                return True
+            if dep in latest_by_service:
+                stack.extend(latest_by_service[dep].depends_on)
+        return False

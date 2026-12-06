@@ -433,3 +433,119 @@ def test_poll_once_suppresses_continuous_escalation_beyond_60s_then_redetects_af
 
     asyncio.run(_run())
     ctrl.db.close()
+
+
+def test_service_down_recovers_deterministically_despite_stale_negative_memory() -> None:
+    from backend.router import ModelRouter
+    from backend.schemas import ActionType, EvidenceItem, Incident, IncidentContext, PlanSource, utc_now_iso
+
+    gemini_called = {"n": 0}
+
+    async def _gemini(_prompt: str, _timeout: float) -> tuple[str, int]:
+        gemini_called["n"] += 1
+        return "{}", 0
+
+    router = ModelRouter(gemini=GeminiProvider(transport=_gemini))
+    inc = Incident(
+        id="inc-down-neg-mem",
+        created_at=utc_now_iso(),
+        root_service="inventory",
+        affected_services=["gateway", "orders", "inventory"],
+        symptom="service_down",
+        version="v1",
+        config_revision="demo-1",
+        fingerprint="a" * 64,
+        evidence=[EvidenceItem(id="e1", kind="health", detail="inventory health probe failed 2 consecutive times")],
+        context=IncidentContext(
+            dependency_health={},
+            traffic_band="unknown",
+            log_signatures=["health_probe_failed"],
+        ),
+    )
+
+    async def _run() -> None:
+        plan, meta = await router.route(
+            inc,
+            {"tier": "miss", "plan": None, "reason": "Negative memory blocked cache"},
+            [],
+            suppressed_actions={"restart"},
+        )
+        assert plan is not None
+        assert plan.action.type == ActionType.RESTART
+        assert plan.action.service == "inventory"
+        assert meta.selected_model == "local_specialist_provider"
+        assert meta.source_enum == PlanSource.SPECIALIST
+        assert meta.llm_used is False
+        assert gemini_called["n"] == 0
+
+    asyncio.run(_run())
+
+
+def test_detector_defers_upstream_error_while_dependency_recovery_active() -> None:
+    det = IncidentDetector()
+    # Warm orders healthy baseline first
+    for _ in range(3):
+        inv = det.normalizer.normalize(
+            {
+                "service": "inventory",
+                "version": "v1",
+                "config_revision": "demo-1",
+                "depends_on": [],
+                "health": "up",
+                "requests": 60,
+                "rps": 2.0,
+                "p95_ms": 15.0,
+                "error_rate": 0.0,
+                "log_signatures": [],
+                "timestamp": utc_now_iso(),
+            }
+        )
+        orders = det.normalizer.normalize(
+            {
+                "service": "orders",
+                "version": "v1",
+                "config_revision": "demo-1",
+                "depends_on": ["inventory"],
+                "health": "up",
+                "requests": 60,
+                "rps": 2.0,
+                "p95_ms": 30.0,
+                "error_rate": 0.0,
+                "log_signatures": [],
+                "timestamp": utc_now_iso(),
+            }
+        )
+        det.detect([inv, orders], active_root_services=set())
+
+    # While inventory is active (EXECUTING/VERIFYING), lingering errors on upstream orders must defer
+    inv_recovered = det.normalizer.normalize(
+        {
+            "service": "inventory",
+            "version": "v1",
+            "config_revision": "demo-1",
+            "depends_on": [],
+            "health": "up",
+            "requests": 10,
+            "rps": 0.3,
+            "p95_ms": 15.0,
+            "error_rate": 0.0,
+            "log_signatures": [],
+            "timestamp": utc_now_iso(),
+        }
+    )
+    orders_stale_err = det.normalizer.normalize(
+        {
+            "service": "orders",
+            "version": "v1",
+            "config_revision": "demo-1",
+            "depends_on": ["inventory"],
+            "health": "up",
+            "requests": 60,
+            "rps": 2.0,
+            "p95_ms": 30.0,
+            "error_rate": 0.40,
+            "log_signatures": ["downstream_inventory_unreachable"],
+            "timestamp": utc_now_iso(),
+        }
+    )
+    assert det.detect([inv_recovered, orders_stale_err], active_root_services={"inventory"}) is None

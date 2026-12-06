@@ -196,7 +196,14 @@ class ModelRouter:
                 {"history": history, "suppressed_actions": suppressed},
             )
             spec_valid, val_reason = self.validator.validate(spec_plan, incident)
-            if spec_valid and spec_plan is not None and spec_plan.action.type.value not in suppressed:
+            if (
+                spec_valid
+                and spec_plan is not None
+                and (
+                    incident.symptom == "service_down"
+                    or spec_plan.action.type.value not in suppressed
+                )
+            ):
                 dur = round((time.perf_counter() - started) * 1000.0, 2)
                 model_name = (
                     "release_correlation"
