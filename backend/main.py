@@ -689,11 +689,20 @@ def create_app(
             except Exception:
                 pass
 
+        latency_opt: Optional[dict[str, Any]] = None
+        lat_path = Path("reports/latency_benchmark_summary.json")
+        if lat_path.exists():
+            try:
+                latency_opt = json.loads(lat_path.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+
         return {
             "rows": rows,
             "summary": summarize_benchmarks(rows) if rows else None,
             "benchmark_a_ml": bench_a or None,
             "benchmark_c_adaption": bench_c or None,
+            "latency_optimization": latency_opt,
         }
 
     @application.post("/api/benchmarks/run", dependencies=[Depends(_require_auth)])

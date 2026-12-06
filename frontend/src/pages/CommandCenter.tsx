@@ -1,27 +1,34 @@
 import React, { useEffect, useState } from "react";
+import { motion } from "framer-motion";
 import {
   Activity,
   AlertTriangle,
   Brain,
   CheckCircle2,
   Clock,
+  Cpu,
   Database,
   Flame,
   Lock,
   RotateCcw,
   ShieldCheck,
+  Sparkles,
   Unlock,
+  UploadCloud,
   Zap,
 } from "lucide-react";
+import { Line, LineChart, ResponsiveContainer } from "recharts";
 import { api, getStoredToken, setStoredToken, type DemoReadinessResponse } from "../services/api";
 import type {
   EventRecord,
   Incident,
   IncidentDetailResponse,
   IncidentState,
+  KpiHistoryPoint,
   ServiceId,
   StatsResponse,
   Telemetry,
+  TelemetryHistoryPoint,
 } from "../types/api";
 import { ApprovalCard } from "../components/ApprovalCard";
 import { IncidentStateBadge, SourceBadge } from "../components/StatusBadge";
@@ -29,6 +36,8 @@ import { TopologyView } from "../components/TopologyView";
 
 interface Props {
   services: Telemetry[];
+  telemetryHistory: Record<ServiceId, TelemetryHistoryPoint[]>;
+  kpiHistory: KpiHistoryPoint[];
   incidents: Incident[];
   selectedDetail: IncidentDetailResponse | null;
   stats: StatsResponse | null;
@@ -54,7 +63,10 @@ function formatEventDetail(ev: EventRecord): string {
     ).toFixed(1)}ms) · ${String(d.reason ?? "")}`;
   }
   if (ev.type === "memory_lookup") {
-    const sim = d.similarity_score !== null && d.similarity_score !== undefined ? ` sim=${d.similarity_score}` : "";
+    const sim =
+      d.similarity_score !== null && d.similarity_score !== undefined
+        ? ` sim=${Number(d.similarity_score).toFixed(3)}`
+        : "";
     return `tier=${String(d.tier ?? "miss")}${sim} · ${String(d.reason ?? "")}`;
   }
   if (ev.type === "cache_promoted" || ev.type === "negative_memory_recorded") {
@@ -163,6 +175,7 @@ function mapIncidentStateToLabel(state: IncidentState): ScenarioRunState["status
 
 export function CommandCenter({
   services,
+  kpiHistory,
   incidents,
   selectedDetail,
   stats,
@@ -182,7 +195,6 @@ export function CommandCenter({
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [eventFilter, setEventFilter] = useState<"all" | "selected">("all");
 
-  // Validate operator token against backend and refresh demo readiness
   useEffect(() => {
     let cancelled = false;
     const checkReadiness = async () => {
@@ -193,7 +205,7 @@ export function CommandCenter({
           setAuthStatus(r.operator_authorized ? "authorized" : "unauthorized");
         }
       } catch {
-        // Ignore transient readiness errors during controller restart
+        // ignore transient polling failure
       }
     };
     void checkReadiness();
@@ -206,7 +218,6 @@ export function CommandCenter({
     };
   }, [incidents.length]);
 
-  // Live timer for an active demo scenario
   useEffect(() => {
     if (
       !activeScenario ||
@@ -220,7 +231,6 @@ export function CommandCenter({
     return () => window.clearInterval(timer);
   }, [activeScenario]);
 
-  // Correlate active scenario to real backend incident & detail
   useEffect(() => {
     if (!activeScenario) return;
     let incId = activeScenario.incidentId;
@@ -230,9 +240,7 @@ export function CommandCenter({
           !activeScenario.knownIds.includes(i.id) &&
           i.root_service === activeScenario.targetService
       );
-      if (match) {
-        incId = match.id;
-      }
+      if (match) incId = match.id;
     }
     if (!incId) return;
 
@@ -288,14 +296,13 @@ export function CommandCenter({
   const activeIncident =
     incidents.find((i) => i.state !== "RESOLVED" && i.state !== "ESCALATED") || null;
 
-  const latestEscalated =
-    incidents[0]?.state === "ESCALATED" ? incidents[0] : null;
-
+  const latestEscalated = incidents[0]?.state === "ESCALATED" ? incidents[0] : null;
   const pendingAttempt =
     selectedDetail?.attempts.find((a) => a.approval === "pending") || null;
 
   const l1Total = (stats?.l1_hits || 0) + (stats?.l1_misses || 0);
-  const l1Rate = l1Total > 0 ? `${(((stats?.l1_hits || 0) / l1Total) * 100).toFixed(0)}%` : "—";
+  const l1RateNum = l1Total > 0 ? ((stats?.l1_hits || 0) / l1Total) * 100 : null;
+  const l1Rate = l1RateNum !== null ? `${l1RateNum.toFixed(0)}%` : "—";
   const l2Total = (stats?.l2_hits || 0) + (stats?.l2_misses || 0);
   const l2Rate = l2Total > 0 ? `${(((stats?.l2_hits || 0) / l2Total) * 100).toFixed(0)}%` : "—";
   const mttrText =
@@ -324,9 +331,8 @@ export function CommandCenter({
       await api.verifyAuth();
       setAuthStatus("authorized");
       setFaultIsError(false);
-      setFaultMsg("Operator token verified and saved for this browser origin.");
-      const r = await api.getDemoReadiness();
-      setReadiness(r);
+      setFaultMsg("Operator token verified and stored for this origin.");
+      setReadiness(await api.getDemoReadiness());
     } catch (err) {
       setStoredToken("");
       setAuthStatus("unauthorized");
@@ -376,20 +382,17 @@ export function CommandCenter({
     try {
       const res = await api.injectFault(service, mode, options);
       setFaultMsg(res.detail);
-      setActiveScenario((prev) =>
-        prev ? { ...prev, status: "Detecting" } : null
-      );
+      setActiveScenario((prev) => (prev ? { ...prev, status: "Detecting" } : null));
       onRefresh();
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Fault action failed";
-      const isAuthErr = msg.toLowerCase().includes("token") || msg.includes("403") || msg.includes("401");
-      if (isAuthErr) {
-        setAuthStatus("unauthorized");
-      }
+      const isAuthErr =
+        msg.toLowerCase().includes("token") || msg.includes("403") || msg.includes("401");
+      if (isAuthErr) setAuthStatus("unauthorized");
       setFaultIsError(true);
       setFaultMsg(
         isAuthErr
-          ? `Unauthorized (HTTP 403): ${msg} — Paste a valid APPROVAL_TOKEN above and click Save.`
+          ? `Unauthorized (HTTP 403): ${msg} — Paste APPROVAL_TOKEN and click Save.`
           : msg
       );
       setActiveScenario(null);
@@ -412,7 +415,8 @@ export function CommandCenter({
       onRefresh();
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Reset failed";
-      const isAuthErr = msg.toLowerCase().includes("token") || msg.includes("403") || msg.includes("401");
+      const isAuthErr =
+        msg.toLowerCase().includes("token") || msg.includes("403") || msg.includes("401");
       if (isAuthErr) setAuthStatus("unauthorized");
       setFaultIsError(true);
       setFaultMsg(msg);
@@ -422,95 +426,103 @@ export function CommandCenter({
   };
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       {latestEscalated && (
-        <div className="rounded-xl bg-rose-500/10 border border-rose-500/40 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5 text-xs text-rose-200">
-            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+        <div className="rounded-xl bg-[#FF4057]/10 border border-[#FF4057]/40 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 text-xs text-[#F5F5F5]">
+            <AlertTriangle className="w-4 h-4 text-[#FF4057] shrink-0" />
             <span>
-              <strong>Escalated Incident Requires Attention:</strong>{" "}
-              <span className="font-mono">{latestEscalated.id.slice(0, 8)}</span> (
-              {latestEscalated.root_service} · {latestEscalated.symptom}). Negative memory or policy safeguards blocked repeat automation.
+              <strong className="text-[#FF4057]">Escalated Incident Attention:</strong>{" "}
+              <span className="font-mono text-[#00D9FF]">#{latestEscalated.id.slice(0, 8)}</span> (
+              {latestEscalated.root_service} · {latestEscalated.symptom}). Negative memory or policy guardrails blocked repeat automation.
             </span>
           </div>
           <button
             type="button"
             onClick={() => onNavigate("incidents")}
-            className="text-xs font-semibold text-rose-300 hover:text-rose-200"
+            className="text-xs font-mono font-semibold text-[#FF4057] hover:underline"
           >
             Inspect Timeline →
           </button>
         </div>
       )}
 
-      {/* Demo Readiness Indicator */}
-      <div className="rounded-xl bg-[#0b1220] border border-slate-800 px-4 py-3">
+      {/* Demo Readiness Strip */}
+      <div className="sl-card px-4 py-3">
         <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
-          <span className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
-            <ShieldCheck className="w-4 h-4 text-cyan-400" />
-            Demo Readiness Checks
+          <span className="text-xs font-semibold text-[#F5F5F5] flex items-center gap-1.5">
+            <ShieldCheck className="w-4 h-4 text-[#00D9FF]" />
+            Demo Readiness Telemetry
           </span>
           <span
-            className={`text-[11px] px-2 py-0.5 rounded font-medium border ${
+            className={`text-[11px] font-mono px-2 py-0.5 rounded border ${
               readiness?.overall_ready
-                ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
-                : "bg-amber-500/15 text-amber-300 border-amber-500/30"
+                ? "bg-[#00E59B]/10 text-[#00E59B] border-[#00E59B]/35"
+                : "bg-[#FFB020]/10 text-[#FFB020] border-[#FFB020]/35"
             }`}
           >
-            {readiness?.overall_ready ? "All Scenarios Ready" : readiness?.blockers?.[0] || "Checking readiness..."}
+            {readiness?.overall_ready
+              ? "READY FOR LIVE DEMO"
+              : readiness?.blockers?.[0] || "CHECKING READINESS..."}
           </span>
         </div>
-        <div className="flex flex-wrap gap-2 text-[11px]">
+        <div className="flex flex-wrap gap-1.5 text-[11px]">
           <ReadinessBadge
             ok={Boolean(readiness?.all_containers_running)}
-            label={`Containers ${readiness ? Object.values(readiness.containers).filter(Boolean).length : 0}/3 Up`}
+            label={`Containers ${
+              readiness ? Object.values(readiness.containers).filter(Boolean).length : 0
+            }/3 Up`}
           />
           <ReadinessBadge
             ok={Boolean(readiness?.fresh_probe_ok)}
             label={
               readiness?.fresh_probe_ok
-                ? `Live /work Probe ${readiness.fresh_probe_latency_ms.toFixed(0)}ms`
-                : "Live Probe Failing"
+                ? `Probe /work ${readiness.fresh_probe_latency_ms.toFixed(0)}ms`
+                : "Probe /work Failing"
             }
           />
           <ReadinessBadge
             ok={(readiness?.active_incidents ?? 0) === 0}
-            label={`Active Conflicts: ${readiness?.active_incidents ?? 0}`}
+            label={`Conflicts: ${readiness?.active_incidents ?? 0}`}
           />
           <ReadinessBadge
             ok={(readiness?.max_cooldown_remaining_s ?? 0) === 0}
             label={
               (readiness?.max_cooldown_remaining_s ?? 0) > 0
                 ? `Cooldown ${readiness?.max_cooldown_remaining_s.toFixed(0)}s`
-                : "Cooldown Ready"
+                : "Cooldown 0s"
             }
           />
           <ReadinessBadge
             ok={authStatus === "authorized"}
-            label={authStatus === "authorized" ? "Operator Authorized" : "Operator Unauthorized"}
+            label={authStatus === "authorized" ? "Auth Valid" : "Auth Missing"}
           />
           <ReadinessBadge
             ok={Boolean(readiness?.l1_socket_failure_ready)}
-            label={readiness?.l1_socket_failure_ready ? "L1 Cache Warm (Orders)" : "L1 Cold (Scen. 2 Builds)"}
+            label={readiness?.l1_socket_failure_ready ? "L1 Orders Warm" : "L1 Orders Cold"}
             advisory
           />
           <ReadinessBadge
             ok={Boolean(readiness?.cloud_ml_connected)}
-            label={readiness?.cloud_ml_connected ? "Render ML Connected" : "Render ML Local Fallback"}
+            label={readiness?.cloud_ml_connected ? "Render ML Connected" : "Render Local Fallback"}
             advisory
           />
           <ReadinessBadge
             ok={Boolean(readiness?.gemini_available)}
-            label={readiness?.gemini_available ? "Gemini Available" : `Gemini (${readiness?.gemini_status || "Fallback"})`}
+            label={
+              readiness?.gemini_available
+                ? "Gemini Ready"
+                : `Gemini (${readiness?.gemini_status || "Fallback"})`
+            }
             advisory
           />
         </div>
       </div>
 
-      {/* KPI Row */}
-      <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-6 gap-3">
+      {/* KPI Row with Live Sparklines */}
+      <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3">
         <KpiCard
-          label="Infrastructure"
+          label="Infrastructure Health"
           value={
             services.length === 0
               ? "Waiting"
@@ -518,70 +530,98 @@ export function CommandCenter({
               ? "Healthy"
               : `${stats?.unhealthy_services} Degraded`
           }
-          sub={`${stats?.healthy_services || 0}/${services.length || 3} services up`}
-          icon={<Activity className="w-4 h-4 text-emerald-400" />}
-          accent={(stats?.unhealthy_services || 0) > 0 ? "text-rose-300" : "text-emerald-300"}
+          sub={`${stats?.healthy_services || 0}/${services.length || 3} recent healthy`}
+          icon={<Activity className="w-4 h-4 text-[#00D9FF]" />}
+          accentColor="#00D9FF"
+          valueClass={(stats?.unhealthy_services || 0) > 0 ? "text-[#FF4057]" : "text-[#00E59B]"}
+          sparkData={kpiHistory.map((k) => ({ v: k.healthy_services }))}
         />
         <KpiCard
-          label="Incidents"
-          value={`${stats?.active_incidents ?? 0} Active`}
-          sub={`${stats?.resolved ?? 0} resolved / ${stats?.incidents ?? 0} total`}
-          icon={<Flame className="w-4 h-4 text-amber-400" />}
+          label="Active Incidents"
+          value={`${stats?.active_incidents ?? 0}`}
+          sub={`${stats?.resolved ?? 0} resolved · ${stats?.escalated ?? 0} escalated`}
+          icon={<Flame className="w-4 h-4 text-[#FFB020]" />}
+          accentColor="#FFB020"
+          valueClass={(stats?.active_incidents ?? 0) > 0 ? "text-[#FF4057]" : "text-[#F5F5F5]"}
+          sparkData={kpiHistory.map((k) => ({ v: k.active_incidents }))}
         />
         <KpiCard
           label="Mean Time to Recover"
           value={mttrText}
-          sub="Verified resolution"
-          icon={<Clock className="w-4 h-4 text-cyan-400" />}
+          sub="Verified end-to-end"
+          icon={<Clock className="w-4 h-4 text-[#00D9FF]" />}
+          accentColor="#00D9FF"
+          sparkData={kpiHistory
+            .filter((k) => k.mttr_s !== null)
+            .map((k) => ({ v: k.mttr_s as number }))}
         />
         <KpiCard
           label="Memory Hit Rate"
           value={`L1 ${l1Rate}`}
           sub={`L2 ${l2Rate} (${stats?.l1_hits || 0} L1 / ${stats?.l2_hits || 0} L2)`}
-          icon={<Database className="w-4 h-4 text-teal-400" />}
+          icon={<Database className="w-4 h-4 text-[#00E59B]" />}
+          accentColor="#00E59B"
+          sparkData={kpiHistory
+            .filter((k) => k.l1_hit_rate_pct !== null)
+            .map((k) => ({ v: k.l1_hit_rate_pct as number }))}
         />
         <KpiCard
           label="LLM Invocations"
           value={`${stats?.llm_calls ?? 0}`}
-          sub={`${stats?.llm_calls_avoided ?? 0} avoided via memory`}
-          icon={<Brain className="w-4 h-4 text-purple-400" />}
+          sub={`${stats?.llm_calls_avoided ?? 0} avoided via cache`}
+          icon={<Brain className="w-4 h-4 text-[#A78BFA]" />}
+          accentColor="#A78BFA"
+          sparkData={kpiHistory.map((k) => ({ v: k.llm_calls }))}
         />
         <KpiCard
           label="Verified Recovery"
           value={successRateText}
           sub={`Policy: ${stats?.promotion_policy || "mvp"}`}
-          icon={<ShieldCheck className="w-4 h-4 text-emerald-400" />}
+          icon={<ShieldCheck className="w-4 h-4 text-[#00E59B]" />}
+          accentColor="#00E59B"
+          valueClass="text-[#00E59B]"
+          sparkData={kpiHistory
+            .filter((k) => k.verified_rate_pct !== null)
+            .map((k) => ({ v: k.verified_rate_pct as number }))}
         />
       </div>
 
-      {/* Live Topology */}
-      <div className="rounded-xl bg-[#0b1220] border border-slate-800 p-5">
-        <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+      {/* Live Interactive Topology */}
+      <div className="sl-card p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 className="text-sm font-semibold text-slate-100">
-              Service Dependency Topology
+            <h2 className="text-sm font-semibold text-[#F5F5F5]">
+              Live Service Dependency Topology
             </h2>
-            <p className="text-xs text-slate-400">
-              Event-driven Docker listener + sub-second telemetry across Gateway → Orders → Inventory
+            <p className="text-xs text-[#858585]">
+              Interactive Gateway → Orders → Inventory mesh · Click any node to inspect evidence and recent vs. 30s metrics
             </p>
           </div>
           <button
             type="button"
             onClick={() => onNavigate("infrastructure")}
-            className="text-xs text-cyan-400 hover:text-cyan-300 font-medium"
+            className="text-xs font-mono text-[#00D9FF] hover:underline"
           >
-            Inspect Infrastructure →
+            Infrastructure Telemetry →
           </button>
         </div>
-        <TopologyView services={services} activeIncident={activeIncident} compact />
+        <TopologyView
+          services={services}
+          activeIncident={activeIncident}
+          selectedDetail={selectedDetail}
+          compact
+        />
       </div>
 
-      {/* Active Incident + Approval + Demo Fault Controls */}
+      {/* Live 7-Stage Incident Lifecycle Bar */}
+      <LifecycleStepper detail={selectedDetail} />
+
+      {/* Active Investigation + Demo Fault Controls */}
       <div className="grid grid-cols-1 xl:grid-cols-3 gap-4">
-        <div className="xl:col-span-2 rounded-xl bg-[#0b1220] border border-slate-800 p-5 space-y-4">
+        <div className="xl:col-span-2 sl-card p-5 space-y-4">
           <div className="flex items-center justify-between">
-            <h2 className="text-sm font-semibold text-slate-100">
-              Active Investigation &amp; Recovery
+            <h2 className="text-sm font-semibold text-[#F5F5F5]">
+              Active Investigation &amp; Recovery Telemetry
             </h2>
             {selectedDetail?.incident && (
               <IncidentStateBadge state={selectedDetail.incident.state} />
@@ -591,41 +631,41 @@ export function CommandCenter({
           {selectedDetail ? (
             <div className="space-y-3">
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
-                <div className="bg-[#060b14] rounded-lg p-3 border border-slate-800">
-                  <div className="text-slate-500">Root Service</div>
-                  <div className="font-semibold text-slate-100 mt-0.5 capitalize">
+                <div className="sl-surface-well p-3">
+                  <div className="text-[#858585] text-[10px] uppercase">Root Service</div>
+                  <div className="font-semibold text-[#F5F5F5] mt-0.5 capitalize">
                     {selectedDetail.incident.root_service}
                   </div>
                 </div>
-                <div className="bg-[#060b14] rounded-lg p-3 border border-slate-800">
-                  <div className="text-slate-500">Symptom</div>
-                  <div className="font-mono text-amber-300 mt-0.5">
+                <div className="sl-surface-well p-3">
+                  <div className="text-[#858585] text-[10px] uppercase">Symptom</div>
+                  <div className="font-mono text-[#FFB020] mt-0.5">
                     {selectedDetail.incident.symptom}
                   </div>
                 </div>
-                <div className="bg-[#060b14] rounded-lg p-3 border border-slate-800">
-                  <div className="text-slate-500">Intelligence Source</div>
+                <div className="sl-surface-well p-3">
+                  <div className="text-[#858585] text-[10px] uppercase">Intelligence</div>
                   <div className="mt-1">
                     {selectedDetail.plan ? (
                       <SourceBadge source={selectedDetail.plan.source} />
                     ) : (
-                      <span className="text-slate-400">Pending</span>
+                      <span className="text-[#858585] font-mono">Pending</span>
                     )}
                   </div>
                 </div>
-                <div className="bg-[#060b14] rounded-lg p-3 border border-slate-800">
-                  <div className="text-slate-500">Diagnosis Time</div>
-                  <div className="font-mono text-cyan-300 mt-0.5">
+                <div className="sl-surface-well p-3">
+                  <div className="text-[#858585] text-[10px] uppercase">RCA Duration</div>
+                  <div className="font-mono text-[#00D9FF] mt-0.5">
                     {selectedDetail.routing
-                      ? `${selectedDetail.routing.inference_duration_ms.toFixed(1)}ms`
+                      ? `${selectedDetail.routing.inference_duration_ms.toFixed(1)} ms`
                       : "—"}
                   </div>
                 </div>
               </div>
 
               {selectedDetail.routing && (
-                <div className="text-xs bg-[#060b14] rounded-lg p-3 border border-slate-800/80 text-slate-300">
-                  <span className="text-purple-300 font-medium">
+                <div className="text-xs sl-surface-well p-3 text-[#F5F5F5]/90">
+                  <span className="font-mono text-[#A78BFA] font-semibold">
                     {selectedDetail.routing.selected_model}:
                   </span>{" "}
                   {selectedDetail.routing.reason}
@@ -633,26 +673,31 @@ export function CommandCenter({
               )}
 
               {selectedDetail.latency_breakdown && (
-                <div className="bg-[#060b14] rounded-lg p-3.5 border border-slate-800 space-y-2.5">
+                <motion.div
+                  initial={{ opacity: 0.7, y: 4 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={{ duration: 0.25 }}
+                  className="sl-surface-well p-3.5 space-y-2.5"
+                >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
-                      <Clock className="w-3.5 h-3.5 text-cyan-400" />
+                    <div className="text-xs font-semibold text-[#F5F5F5] flex items-center gap-1.5">
+                      <Clock className="w-3.5 h-3.5 text-[#00D9FF]" />
                       Recovery Latency Breakdown
                     </div>
-                    <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-medium">
-                      <span className="px-2 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 uppercase">
+                    <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono">
+                      <span className="px-2 py-0.5 rounded bg-[#00D9FF]/12 text-[#00D9FF] border border-[#00D9FF]/35 uppercase">
                         {selectedDetail.latency_breakdown.verification_profile} profile
                       </span>
-                      <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">
+                      <span className="px-2 py-0.5 rounded bg-[#101010] text-[#858585] border border-[#202020]">
                         {selectedDetail.latency_breakdown.trigger}
                       </span>
                       <span
                         className={`px-2 py-0.5 rounded border ${
                           selectedDetail.latency_breakdown.post_recovery_status === "relapsed"
-                            ? "bg-rose-500/15 text-rose-300 border-rose-500/30"
+                            ? "bg-[#FF4057]/12 text-[#FF4057] border-[#FF4057]/35"
                             : selectedDetail.latency_breakdown.post_recovery_status === "sustained"
-                            ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
-                            : "bg-amber-500/15 text-amber-300 border-amber-500/30"
+                            ? "bg-[#00E59B]/12 text-[#00E59B] border-[#00E59B]/35"
+                            : "bg-[#FFB020]/12 text-[#FFB020] border-[#FFB020]/35"
                         }`}
                       >
                         Post-Recovery: {selectedDetail.latency_breakdown.post_recovery_status}
@@ -660,50 +705,39 @@ export function CommandCenter({
                     </div>
                   </div>
                   <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2 text-xs">
-                    <div className="rounded bg-[#0b1220] px-2.5 py-2 border border-slate-800/80">
-                      <div className="text-[10px] text-slate-500">Detection</div>
-                      <div className="font-mono text-slate-200 mt-0.5">
-                        {selectedDetail.latency_breakdown.detection_ms.toFixed(0)}ms
-                      </div>
-                    </div>
-                    <div className="rounded bg-[#0b1220] px-2.5 py-2 border border-slate-800/80">
-                      <div className="text-[10px] text-slate-500">RCA / Route</div>
-                      <div className="font-mono text-slate-200 mt-0.5">
-                        {selectedDetail.latency_breakdown.rca_ms.toFixed(1)}ms
-                      </div>
-                    </div>
-                    <div className="rounded bg-[#0b1220] px-2.5 py-2 border border-slate-800/80">
-                      <div className="text-[10px] text-slate-500">Execution</div>
-                      <div className="font-mono text-slate-200 mt-0.5">
-                        {selectedDetail.latency_breakdown.execution_ms.toFixed(0)}ms
-                      </div>
-                    </div>
-                    <div className="rounded bg-[#0b1220] px-2.5 py-2 border border-slate-800/80">
-                      <div className="text-[10px] text-slate-500">Verification</div>
-                      <div className="font-mono text-slate-200 mt-0.5">
-                        {(selectedDetail.latency_breakdown.verification_ms / 1000).toFixed(2)}s
-                      </div>
-                    </div>
-                    <div className="rounded bg-[#0b1220] px-2.5 py-2 border border-emerald-500/30">
-                      <div className="text-[10px] text-slate-500">Total Recovery</div>
-                      <div className="font-mono font-semibold text-emerald-300 mt-0.5">
-                        {(selectedDetail.latency_breakdown.total_recovery_ms / 1000).toFixed(2)}s
-                      </div>
-                    </div>
-                    <div className="rounded bg-[#0b1220] px-2.5 py-2 border border-slate-800/80">
-                      <div className="text-[10px] text-slate-500">Intelligence</div>
-                      <div className="font-mono text-purple-300 truncate mt-0.5" title={selectedDetail.latency_breakdown.intelligence_source}>
-                        {selectedDetail.latency_breakdown.intelligence_source}
-                      </div>
-                    </div>
-                    <div className="rounded bg-[#0b1220] px-2.5 py-2 border border-slate-800/80">
-                      <div className="text-[10px] text-slate-500">LLM Avoided</div>
-                      <div className="font-mono text-cyan-300 mt-0.5">
-                        {selectedDetail.latency_breakdown.llm_calls_avoided} ({selectedDetail.latency_breakdown.llm_calls} used)
-                      </div>
-                    </div>
+                    <MetricBox
+                      label="Detection"
+                      value={`${selectedDetail.latency_breakdown.detection_ms.toFixed(0)}ms`}
+                    />
+                    <MetricBox
+                      label="RCA / Route"
+                      value={`${selectedDetail.latency_breakdown.rca_ms.toFixed(1)}ms`}
+                    />
+                    <MetricBox
+                      label="Execution"
+                      value={`${selectedDetail.latency_breakdown.execution_ms.toFixed(0)}ms`}
+                    />
+                    <MetricBox
+                      label="Verification"
+                      value={`${(selectedDetail.latency_breakdown.verification_ms / 1000).toFixed(2)}s`}
+                    />
+                    <MetricBox
+                      label="Total Recovery"
+                      value={`${(selectedDetail.latency_breakdown.total_recovery_ms / 1000).toFixed(2)}s`}
+                      highlight="#00E59B"
+                    />
+                    <MetricBox
+                      label="Intelligence"
+                      value={selectedDetail.latency_breakdown.intelligence_source}
+                      highlight="#A78BFA"
+                    />
+                    <MetricBox
+                      label="LLM Avoided"
+                      value={`${selectedDetail.latency_breakdown.llm_calls_avoided} (${selectedDetail.latency_breakdown.llm_calls} used)`}
+                      highlight="#00D9FF"
+                    />
                   </div>
-                </div>
+                </motion.div>
               )}
 
               {pendingAttempt && selectedDetail.incident.state === "AWAITING_APPROVAL" && (
@@ -719,55 +753,54 @@ export function CommandCenter({
                 <button
                   type="button"
                   onClick={() => onNavigate("incidents")}
-                  className="text-xs text-cyan-400 hover:text-cyan-300 font-medium"
+                  className="text-xs font-mono text-[#00D9FF] hover:underline"
                 >
-                  Open Full Incident Evidence &amp; Timeline →
+                  Inspect Full Causal Graph &amp; Timeline →
                 </button>
               </div>
             </div>
           ) : (
-            <div className="rounded-lg bg-[#060b14] border border-slate-800 p-6 text-center text-xs text-slate-400">
-              <CheckCircle2 className="w-6 h-6 text-emerald-400 mx-auto mb-2" />
-              No incidents recorded yet. System is actively monitoring live traffic.
+            <div className="sl-surface-well p-8 text-center text-xs text-[#858585]">
+              <CheckCircle2 className="w-6 h-6 text-[#00E59B] mx-auto mb-2" />
+              No incidents recorded yet. System is monitoring live service telemetry.
             </div>
           )}
         </div>
 
-        {/* Controlled Fault Injection Panel */}
-        <div className="rounded-xl bg-[#0b1220] border border-slate-800 p-5 space-y-3">
+        {/* Redesigned Demo Fault Controls */}
+        <div className="sl-card p-5 space-y-3">
           <div className="flex items-center justify-between gap-2">
-            <h2 className="text-sm font-semibold text-slate-100 flex items-center gap-2">
-              <Zap className="w-4 h-4 text-amber-400" />
+            <h2 className="text-sm font-semibold text-[#F5F5F5] flex items-center gap-2">
+              <Zap className="w-4 h-4 text-[#FFB020]" />
               Demo Fault Controls
             </h2>
             <span
-              className={`inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded border ${
+              className={`inline-flex items-center gap-1 text-[10px] font-mono font-semibold px-2 py-0.5 rounded border ${
                 authStatus === "authorized"
-                  ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
-                  : "bg-amber-500/15 text-amber-300 border-amber-500/30"
+                  ? "bg-[#00E59B]/12 text-[#00E59B] border-[#00E59B]/35"
+                  : "bg-[#FFB020]/12 text-[#FFB020] border-[#FFB020]/35"
               }`}
             >
               {authStatus === "authorized" ? (
                 <>
-                  <Unlock className="w-3 h-3" /> Authorized
+                  <Unlock className="w-3 h-3" /> AUTHORIZED
                 </>
               ) : (
                 <>
-                  <Lock className="w-3 h-3" /> Unauthorized
+                  <Lock className="w-3 h-3" /> UNAUTHORIZED
                 </>
               )}
             </span>
           </div>
 
-          {/* Operator Token Validation Bar */}
-          <div className="rounded-lg bg-[#060b14] border border-slate-800 p-2.5 space-y-1.5">
-            <div className="flex items-center justify-between text-[11px] text-slate-400">
+          <div className="sl-surface-well p-2.5 space-y-1.5">
+            <div className="flex items-center justify-between text-[11px] text-[#858585]">
               <span>Operator Token (.env APPROVAL_TOKEN)</span>
               {authStatus === "authorized" && (
                 <button
                   type="button"
                   onClick={() => void handleClearToken()}
-                  className="text-rose-300 hover:text-rose-200 underline"
+                  className="text-[#FF4057] hover:underline font-mono text-[10px]"
                 >
                   Clear Token
                 </button>
@@ -780,22 +813,23 @@ export function CommandCenter({
                 onChange={(e) => setTokenInput(e.target.value)}
                 placeholder={
                   authStatus === "authorized"
-                    ? "Authorized token saved (paste to replace)"
+                    ? "Authorized token active (paste to replace)"
                     : "Paste APPROVAL_TOKEN..."
                 }
-                className="flex-1 min-w-0 rounded bg-[#0b1220] border border-slate-700 px-2 py-1 text-[11px] text-slate-100 focus:outline-none focus:border-cyan-500"
+                className="flex-1 min-w-0 rounded bg-[#090909] border border-[#262626] px-2.5 py-1 text-[11px] font-mono text-[#F5F5F5] focus:outline-none focus:border-[#00D9FF]"
               />
               <button
                 type="button"
                 disabled={authBusy}
                 onClick={() => void handleSaveToken()}
-                className="px-2.5 py-1 rounded bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-[11px] font-semibold text-white shrink-0"
+                className="px-3 py-1 rounded bg-[#00D9FF] hover:bg-[#00D9FF]/90 text-black disabled:opacity-50 text-[11px] font-semibold shrink-0"
               >
-                {authBusy ? "Checking..." : "Save"}
+                {authBusy ? "..." : "Save"}
               </button>
             </div>
-            <p className="text-[10px] text-slate-500 leading-snug">
-              Stored in local browser storage per origin for local demo controls; validated via <code className="text-slate-400">/api/auth/verify</code>.
+            <p className="text-[10px] text-[#858585] leading-snug">
+              Origin-scoped <code className="text-[#F5F5F5]">localStorage</code> · Validated via{" "}
+              <code className="text-[#00D9FF]">/api/auth/verify</code>
             </p>
           </div>
 
@@ -809,19 +843,23 @@ export function CommandCenter({
             return (
               <div className="grid grid-cols-1 gap-2">
                 <ScenarioButton
+                  icon={<Cpu className="w-3.5 h-3.5 text-[#00D9FF]" />}
                   title="Scenario 1 — Live Container Outage"
-                  subtitle="Stop Inventory via Docker adapter · Event-driven deterministic restart"
+                  subtitle="Docker stop Inventory · Event detection + deterministic restart"
                   disabled={disabledBase || invCooldown > 0 || !readiness?.containers?.inventory}
                   cooldownSec={invCooldown}
                   active={activeScenario?.key === "s1_outage"}
                   onClick={() => void triggerScenario("s1_outage", "inventory", "outage")}
                 />
                 <ScenarioButton
+                  icon={<Database className="w-3.5 h-3.5 text-[#00E59B]" />}
                   title="Scenario 2 — Repeated Orders Socket Failure"
                   subtitle={
                     readiness?.l1_socket_failure_ready && l1Action?.type
-                      ? `Cached: ${l1Action.type}(${l1Action.service}) · ${(readiness.l1_cached_root_cause || "").slice(0, 48)}`
-                      : "Reproducible Orders socket_failure · Builds & reuses L1/L2 cache"
+                      ? `Cached: ${l1Action.type}(${l1Action.service}) · ${(
+                          readiness.l1_cached_root_cause || ""
+                        ).slice(0, 44)}`
+                      : "Reproducible Orders socket_failure · L1/L2 memory reuse"
                   }
                   disabled={disabledBase || ordCooldown > 0 || !readiness?.containers?.orders}
                   cooldownSec={ordCooldown}
@@ -834,8 +872,9 @@ export function CommandCenter({
                   }
                 />
                 <ScenarioButton
+                  icon={<Sparkles className="w-3.5 h-3.5 text-[#A78BFA]" />}
                   title="Scenario 3 — Unfamiliar Infrastructure Failure"
-                  subtitle="Inject novel fault · RF abstention -> Gemini Flash + Adaption"
+                  subtitle="Inject novel fault · RF abstention → Gemini + Adaption"
                   disabled={disabledBase || ordCooldown > 0 || !readiness?.containers?.orders}
                   cooldownSec={ordCooldown}
                   active={activeScenario?.key === "s3_unfamiliar"}
@@ -848,6 +887,7 @@ export function CommandCenter({
                   }
                 />
                 <ScenarioButton
+                  icon={<UploadCloud className="w-3.5 h-3.5 text-[#FFB020]" />}
                   title="Scenario 4 — Faulty Deployment"
                   subtitle="Deploy Orders v2 · Human-approved rollback & version check"
                   disabled={disabledBase || ordCooldown > 0 || !readiness?.containers?.orders}
@@ -859,7 +899,7 @@ export function CommandCenter({
                   type="button"
                   disabled={faultBusy || authStatus !== "authorized"}
                   onClick={() => void resetAllServices()}
-                  className="w-full flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-cyan-600/20 hover:bg-cyan-600/30 disabled:opacity-50 border border-cyan-500/40 text-cyan-200 transition-colors"
+                  className="w-full flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-[#101010] hover:bg-[#161616] disabled:opacity-45 border border-[#262626] text-[#00D9FF] transition-colors"
                 >
                   <RotateCcw className="w-3.5 h-3.5" />
                   Reset All Demo Services
@@ -869,19 +909,17 @@ export function CommandCenter({
           })()}
 
           {activeScenario && (
-            <div className="rounded-lg bg-[#060b14] border border-cyan-500/30 p-3 space-y-2 text-xs">
+            <div className="sl-surface-well border-[#00D9FF]/35 p-3 space-y-2 text-xs">
               <div className="flex items-center justify-between gap-2">
-                <span className="font-semibold text-cyan-300">
-                  Live Scenario Telemetry
-                </span>
-                <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-200 font-semibold text-[11px]">
+                <span className="font-semibold text-[#00D9FF]">Live Scenario Telemetry</span>
+                <span className="px-2 py-0.5 rounded bg-[#101010] border border-[#262626] text-[#F5F5F5] font-mono text-[10px]">
                   {activeScenario.status}
                 </span>
               </div>
               <div className="grid grid-cols-2 gap-1.5 text-[11px]">
                 <div>
-                  <span className="text-slate-500">Elapsed Timer:</span>{" "}
-                  <span className="font-mono text-emerald-300">
+                  <span className="text-[#858585]">Timer:</span>{" "}
+                  <span className="font-mono text-[#00E59B]">
                     {(
                       (activeScenario.finalDurationMs !== null
                         ? activeScenario.finalDurationMs
@@ -891,20 +929,22 @@ export function CommandCenter({
                   </span>
                 </div>
                 <div>
-                  <span className="text-slate-500">Incident:</span>{" "}
-                  <span className="font-mono text-slate-200">
-                    {activeScenario.incidentId ? `#${activeScenario.incidentId.slice(0, 8)}` : "Pending"}
+                  <span className="text-[#858585]">Incident:</span>{" "}
+                  <span className="font-mono text-[#F5F5F5]">
+                    {activeScenario.incidentId
+                      ? `#${activeScenario.incidentId.slice(0, 8)}`
+                      : "Pending"}
                   </span>
                 </div>
                 <div className="col-span-2 truncate">
-                  <span className="text-slate-500">Source:</span>{" "}
-                  <span className="font-mono text-purple-300">
+                  <span className="text-[#858585]">Source:</span>{" "}
+                  <span className="font-mono text-[#A78BFA]">
                     {scenarioDetail?.routing?.selected_model || "Pending"}
                   </span>
                 </div>
                 <div>
-                  <span className="text-slate-500">Action:</span>{" "}
-                  <span className="font-mono text-slate-200">
+                  <span className="text-[#858585]">Action:</span>{" "}
+                  <span className="font-mono text-[#F5F5F5]">
                     {scenarioDetail?.plan
                       ? `${scenarioDetail.plan.action.type}(${scenarioDetail.plan.action.service}${
                           scenarioDetail.plan.action.target_version
@@ -915,25 +955,24 @@ export function CommandCenter({
                   </span>
                 </div>
                 <div>
-                  <span className="text-slate-500">Probes:</span>{" "}
-                  <span className="font-mono text-slate-200">
+                  <span className="text-[#858585]">Probes:</span>{" "}
+                  <span className="font-mono text-[#F5F5F5]">
                     {(() => {
                       const samples = scenarioDetail?.attempts?.[0]?.verification?.samples;
                       if (!samples) return "0/6";
-                      const passed = samples.filter((s) => s.ok).length;
-                      return `${passed}/${samples.length}`;
+                      return `${samples.filter((s) => s.ok).length}/${samples.length}`;
                     })()}
                   </span>
                 </div>
                 <div>
-                  <span className="text-slate-500">LLM Calls:</span>{" "}
-                  <span className="font-mono text-slate-200">
+                  <span className="text-[#858585]">LLM Calls:</span>{" "}
+                  <span className="font-mono text-[#F5F5F5]">
                     {scenarioDetail?.routing?.llm_used ? 1 : 0}
                   </span>
                 </div>
                 <div>
-                  <span className="text-slate-500">Controller Total:</span>{" "}
-                  <span className="font-mono text-cyan-300">
+                  <span className="text-[#858585]">Final:</span>{" "}
+                  <span className="font-mono text-[#00D9FF]">
                     {scenarioDetail?.latency_breakdown?.total_recovery_ms
                       ? `${(scenarioDetail.latency_breakdown.total_recovery_ms / 1000).toFixed(2)}s`
                       : "—"}
@@ -947,8 +986,8 @@ export function CommandCenter({
             <div
               className={`text-xs rounded-lg p-2.5 border ${
                 faultIsError
-                  ? "bg-rose-500/10 border-rose-500/30 text-rose-200"
-                  : "bg-[#060b14] border-slate-800 text-slate-300"
+                  ? "bg-[#FF4057]/10 border-[#FF4057]/35 text-[#FF4057]"
+                  : "sl-surface-well text-[#F5F5F5]"
               }`}
             >
               {faultMsg}
@@ -957,32 +996,30 @@ export function CommandCenter({
         </div>
       </div>
 
-      {/* Live Event Stream */}
-      <div className="rounded-xl bg-[#0b1220] border border-slate-800 p-5">
+      {/* Recent Controller Audit Events */}
+      <div className="sl-card p-5">
         <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-          <h2 className="text-sm font-semibold text-slate-100">
-            Recent Controller Audit Events
-          </h2>
-          <div className="flex items-center gap-1.5 text-[11px]">
+          <h2 className="text-sm font-semibold text-[#F5F5F5]">Recent Controller Audit Events</h2>
+          <div className="flex items-center gap-1.5 text-[11px] font-mono">
             <button
               type="button"
               onClick={() => setEventFilter("all")}
-              className={`px-2 py-1 rounded border ${
+              className={`px-2.5 py-1 rounded border ${
                 eventFilter === "all"
-                  ? "bg-cyan-500/15 text-cyan-300 border-cyan-500/40"
-                  : "bg-[#060b14] text-slate-400 border-slate-800 hover:text-slate-200"
+                  ? "bg-[#00D9FF]/12 text-[#00D9FF] border-[#00D9FF]/40"
+                  : "bg-[#050505] text-[#858585] border-[#202020] hover:text-[#F5F5F5]"
               }`}
             >
-              All Recent ({events.length})
+              All ({events.length})
             </button>
             {selectedDetail?.incident && (
               <button
                 type="button"
                 onClick={() => setEventFilter("selected")}
-                className={`px-2 py-1 rounded border font-mono ${
+                className={`px-2.5 py-1 rounded border ${
                   eventFilter === "selected"
-                    ? "bg-cyan-500/15 text-cyan-300 border-cyan-500/40"
-                    : "bg-[#060b14] text-slate-400 border-slate-800 hover:text-slate-200"
+                    ? "bg-[#00D9FF]/12 text-[#00D9FF] border-[#00D9FF]/40"
+                    : "bg-[#050505] text-[#858585] border-[#202020] hover:text-[#F5F5F5]"
                 }`}
               >
                 #{selectedDetail.incident.id.slice(0, 8)}
@@ -996,37 +1033,32 @@ export function CommandCenter({
               ? events.filter((e) => e.incident_id === selectedDetail.incident.id)
               : events;
           if (filtered.length === 0) {
-            return (
-              <div className="text-xs text-slate-500">
-                No audit events recorded for this filter yet.
-              </div>
-            );
+            return <div className="text-xs text-[#858585]">No audit events recorded yet.</div>;
           }
           return (
             <div className="space-y-1.5 max-h-64 overflow-y-auto pr-1">
               {filtered.slice(0, 25).map((ev) => {
                 const summary = formatEventDetail(ev);
-                const localTime = new Date(ev.timestamp).toLocaleTimeString();
                 return (
                   <div
                     key={ev.seq}
                     title={JSON.stringify(ev.detail, null, 2)}
-                    className="flex items-center justify-between gap-3 text-xs bg-[#060b14] rounded-lg px-3 py-2 border border-slate-800/70"
+                    className="flex items-center justify-between gap-3 text-xs sl-surface-well px-3 py-2"
                   >
                     <div className="flex items-center gap-2 flex-1 min-w-0">
-                      <span className="font-mono text-slate-500 shrink-0">#{ev.seq}</span>
-                      <span className="px-1.5 py-0.5 rounded bg-slate-800 text-cyan-300 font-mono text-[11px] shrink-0">
+                      <span className="font-mono text-[#858585] shrink-0">#{ev.seq}</span>
+                      <span className="px-1.5 py-0.5 rounded bg-[#101010] border border-[#202020] text-[#00D9FF] font-mono text-[10px] shrink-0">
                         {ev.type}
                       </span>
                       {ev.incident_id && (
-                        <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-400 font-mono text-[10px] shrink-0">
+                        <span className="px-1.5 py-0.5 rounded bg-[#090909] border border-[#1b1b1b] text-[#858585] font-mono text-[10px] shrink-0">
                           {ev.incident_id.slice(0, 8)}
                         </span>
                       )}
-                      <span className="text-slate-300 truncate">{summary}</span>
+                      <span className="text-[#F5F5F5]/90 truncate">{summary}</span>
                     </div>
-                    <span className="font-mono text-[11px] text-slate-500 shrink-0">
-                      {localTime}
+                    <span className="font-mono text-[10px] text-[#858585] shrink-0">
+                      {ev.timestamp.slice(11, 19)}Z
                     </span>
                   </div>
                 );
@@ -1039,27 +1071,187 @@ export function CommandCenter({
   );
 }
 
+function LifecycleStepper({ detail }: { detail: IncidentDetailResponse | null }) {
+  const inc = detail?.incident;
+  const lb = detail?.latency_breakdown;
+  const st = inc?.state;
+
+  const activeIdx = !inc
+    ? -1
+    : st === "DETECTED"
+    ? 1
+    : st === "INVESTIGATING"
+    ? 2
+    : st === "AWAITING_APPROVAL"
+    ? 3
+    : st === "EXECUTING"
+    ? 4
+    : st === "VERIFYING"
+    ? 5
+    : st === "RESOLVED"
+    ? 6
+    : 2;
+
+  const steps = [
+    { label: "DETECT", ms: lb ? `${lb.detection_ms.toFixed(0)}ms` : null },
+    { label: "CORRELATE", ms: lb ? `${lb.dependency_correlation_ms.toFixed(0)}ms` : null },
+    { label: "DIAGNOSE", ms: lb ? `${lb.rca_ms.toFixed(1)}ms` : null },
+    { label: "AUTHORIZE", ms: lb ? `${lb.policy_ms.toFixed(1)}ms` : null },
+    { label: "EXECUTE", ms: lb ? `${lb.execution_ms.toFixed(0)}ms` : null },
+    { label: "VERIFY", ms: lb ? `${(lb.verification_ms / 1000).toFixed(2)}s` : null },
+    {
+      label: "LEARN",
+      ms: lb ? `${lb.persistence_ms.toFixed(1)}ms` : null,
+    },
+  ];
+
+  return (
+    <div className="sl-card p-4 space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="text-xs font-semibold text-[#F5F5F5] flex items-center gap-2">
+          Autonomous Recovery Lifecycle
+          {inc && <span className="font-mono text-[11px] text-[#858585]">#{inc.id.slice(0, 8)}</span>}
+        </div>
+        <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
+          {lb ? (
+            <>
+              <span className="text-[#00E59B]">
+                Initial Verified: {(lb.total_recovery_ms / 1000).toFixed(2)}s
+              </span>
+              <span className="text-[#202020]">|</span>
+              <span
+                className={
+                  lb.post_recovery_status === "relapsed"
+                    ? "text-[#FF4057]"
+                    : lb.post_recovery_status === "sustained"
+                    ? "text-[#00E59B]"
+                    : "text-[#FFB020]"
+                }
+              >
+                Sustained Confirmation:{" "}
+                {lb.sustained_confirmation_ms
+                  ? `${(lb.sustained_confirmation_ms / 1000).toFixed(1)}s (${lb.post_recovery_status})`
+                  : lb.post_recovery_status}
+              </span>
+            </>
+          ) : (
+            <span className="text-[#858585]">Awaiting active lifecycle metrics</span>
+          )}
+        </div>
+      </div>
+
+      <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2">
+        {steps.map((s, idx) => {
+          const isDone = inc && (st === "RESOLVED" || idx < activeIdx);
+          const isCurrent = inc && st !== "RESOLVED" && st !== "ESCALATED" && idx === activeIdx;
+          const isErr = inc && (st === "ESCALATED" || st === "RECOVERY_FAILED") && idx === activeIdx;
+
+          return (
+            <div
+              key={s.label}
+              className={`rounded-lg px-2.5 py-2 border transition-colors ${
+                isErr
+                  ? "bg-[#FF4057]/12 border-[#FF4057]/45"
+                  : isCurrent
+                  ? "bg-[#00D9FF]/12 border-[#00D9FF]/50"
+                  : isDone
+                  ? "bg-[#00E59B]/8 border-[#00E59B]/30"
+                  : "bg-[#050505] border-[#202020]"
+              }`}
+            >
+              <div className="flex items-center justify-between text-[10px] font-mono">
+                <span
+                  className={
+                    isErr
+                      ? "text-[#FF4057] font-semibold"
+                      : isCurrent
+                      ? "text-[#00D9FF] font-semibold"
+                      : isDone
+                      ? "text-[#00E59B] font-semibold"
+                      : "text-[#858585]"
+                  }
+                >
+                  {idx + 1}. {s.label}
+                </span>
+              </div>
+              <div className="font-mono text-[11px] text-[#F5F5F5] mt-1">
+                {s.ms || (isCurrent ? "Active" : isDone ? "OK" : "—")}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function MetricBox({
+  label,
+  value,
+  highlight = "#F5F5F5",
+}: {
+  label: string;
+  value: string;
+  highlight?: string;
+}) {
+  return (
+    <div className="rounded bg-[#090909] px-2.5 py-2 border border-[#202020]">
+      <div className="text-[10px] text-[#858585]">{label}</div>
+      <div className="font-mono text-xs mt-0.5 truncate" style={{ color: highlight }}>
+        {value}
+      </div>
+    </div>
+  );
+}
+
 function KpiCard({
   label,
   value,
   sub,
   icon,
-  accent = "text-slate-100",
+  accentColor,
+  valueClass = "text-[#F5F5F5]",
+  sparkData,
 }: {
   label: string;
   value: string;
   sub: string;
   icon: React.ReactNode;
-  accent?: string;
+  accentColor: string;
+  valueClass?: string;
+  sparkData: Array<{ v: number }>;
 }) {
   return (
-    <div className="rounded-xl bg-[#0b1220] border border-slate-800 p-4">
-      <div className="flex items-center justify-between text-xs text-slate-400">
-        <span>{label}</span>
-        {icon}
+    <div className="sl-card p-4 flex flex-col justify-between">
+      <div>
+        <div className="flex items-center justify-between text-[11px] text-[#858585]">
+          <span className="truncate">{label}</span>
+          {icon}
+        </div>
+        <div className={`text-lg font-semibold font-mono mt-1.5 ${valueClass}`}>{value}</div>
+        <div className="text-[10px] text-[#858585] mt-0.5 truncate">{sub}</div>
       </div>
-      <div className={`text-lg font-bold mt-1.5 ${accent}`}>{value}</div>
-      <div className="text-[11px] text-slate-500 mt-0.5 truncate">{sub}</div>
+
+      <div className="h-7 mt-2.5">
+        {sparkData.length >= 2 ? (
+          <ResponsiveContainer width="100%" height="100%">
+            <LineChart data={sparkData}>
+              <Line
+                type="monotone"
+                dataKey="v"
+                stroke={accentColor}
+                strokeWidth={1.6}
+                dot={false}
+                isAnimationActive={false}
+              />
+            </LineChart>
+          </ResponsiveContainer>
+        ) : (
+          <div className="h-full flex items-end text-[9px] font-mono text-[#858585]/70">
+            Sampling live trend...
+          </div>
+        )}
+      </div>
     </div>
   );
 }
@@ -1074,14 +1266,15 @@ function ReadinessBadge({
   advisory?: boolean;
 }) {
   const cls = ok
-    ? "bg-emerald-500/10 text-emerald-300 border-emerald-500/30"
+    ? "bg-[#00E59B]/10 text-[#00E59B] border-[#00E59B]/30"
     : advisory
-    ? "bg-slate-800/80 text-slate-300 border-slate-700"
-    : "bg-amber-500/10 text-amber-300 border-amber-500/30";
-  return <span className={`px-2 py-0.5 rounded border font-medium ${cls}`}>{label}</span>;
+    ? "bg-[#101010] text-[#858585] border-[#202020]"
+    : "bg-[#FFB020]/10 text-[#FFB020] border-[#FFB020]/35";
+  return <span className={`px-2 py-0.5 rounded border font-mono ${cls}`}>{label}</span>;
 }
 
 function ScenarioButton({
+  icon,
   title,
   subtitle,
   disabled,
@@ -1089,6 +1282,7 @@ function ScenarioButton({
   active,
   onClick,
 }: {
+  icon: React.ReactNode;
   title: string;
   subtitle: string;
   disabled: boolean;
@@ -1101,19 +1295,24 @@ function ScenarioButton({
       type="button"
       disabled={disabled}
       onClick={onClick}
-      className={`w-full text-left px-3 py-2 rounded-lg border transition-colors ${
+      className={`w-full text-left px-3 py-2.5 rounded-lg border transition-colors ${
         active
-          ? "bg-cyan-500/15 border-cyan-500/50 text-cyan-100"
-          : "bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-200 disabled:opacity-50 disabled:hover:bg-slate-900"
+          ? "bg-[#00D9FF]/12 border-[#00D9FF]/50 text-[#F5F5F5]"
+          : "bg-[#090909] hover:bg-[#101010] border-[#202020] text-[#F5F5F5] disabled:opacity-45 disabled:hover:bg-[#090909]"
       }`}
     >
       <div className="flex items-center justify-between gap-2 text-xs font-medium">
-        <span>{title}</span>
+        <span className="inline-flex items-center gap-2 min-w-0">
+          {icon}
+          <span className="truncate">{title}</span>
+        </span>
         {cooldownSec > 0 && (
-          <span className="text-[10px] font-mono text-amber-300">Cooldown {cooldownSec.toFixed(0)}s</span>
+          <span className="text-[10px] font-mono text-[#FFB020] shrink-0">
+            Cooldown {cooldownSec.toFixed(0)}s
+          </span>
         )}
       </div>
-      <div className="text-[10px] text-slate-400 truncate mt-0.5">{subtitle}</div>
+      <div className="text-[10px] text-[#858585] truncate mt-0.5 pl-5">{subtitle}</div>
     </button>
   );
 }

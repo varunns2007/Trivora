@@ -322,6 +322,46 @@ export interface BenchmarkSummaryMode {
   cache_hit_rate: number | null;
 }
 
+export interface LatencyBenchmarkTrial {
+  scenario: string;
+  trial: number;
+  incident_id: string;
+  root_service: ServiceId;
+  symptom: string;
+  final_state: string;
+  trigger: string;
+  intelligence_source: string;
+  memory_tier: string | null;
+  verification_profile: string;
+  extended_verification: boolean;
+  post_recovery_status: string;
+  detection_ms: number | null;
+  rca_ms: number | null;
+  execution_ms: number | null;
+  readiness_ms: number | null;
+  verification_ms: number | null;
+  service_restoration_ms: number | null;
+  internal_total_ms: number | null;
+  wall_clock_recovery_ms: number;
+  sustained_confirmation_ms: number | null;
+  llm_calls: number;
+  llm_calls_avoided: number;
+  tokens_used: number;
+  cloud_inference_requests: number;
+}
+
+export interface LatencyScenarioStats {
+  trials: number;
+  resolved: number;
+  relapsed: number;
+  wall_clock_ms: { min: number; median: number; p95: number; max: number; mean: number };
+  internal_total_ms: { min: number; median: number; p95: number; max: number; mean: number };
+  llm_calls_total: number;
+  llm_avoided_total: number;
+  tokens_total: number;
+  cloud_requests_total: number;
+}
+
 export interface BenchmarkResponse {
   rows: BenchmarkRow[];
   summary: {
@@ -332,6 +372,35 @@ export interface BenchmarkResponse {
   } | null;
   benchmark_a_ml?: Record<string, Record<string, unknown>> | null;
   benchmark_c_adaption?: Record<string, unknown> | null;
+  latency_optimization?: {
+    rows: LatencyBenchmarkTrial[];
+    summary: Record<string, LatencyScenarioStats>;
+  } | null;
+}
+
+export interface TelemetryHistoryPoint {
+  ts: string;
+  label: string;
+  epochMs: number;
+  health: HealthState;
+  current_health_status: "healthy" | "degraded" | "down";
+  rps: number;
+  p95_ms: number;
+  recent_p95_ms: number;
+  error_rate_pct: number;
+  recent_error_rate_pct: number;
+  cpu_pct: number;
+  memory_mb: number;
+}
+
+export interface KpiHistoryPoint {
+  label: string;
+  healthy_services: number;
+  active_incidents: number;
+  mttr_s: number | null;
+  l1_hit_rate_pct: number | null;
+  llm_calls: number;
+  verified_rate_pct: number | null;
 }
 
 export interface SettingsResponse {

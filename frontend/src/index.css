@@ -1,10 +1,36 @@
 @import "tailwindcss";
+@import "@xyflow/react/dist/style.css";
 
 @layer base {
+  :root {
+    --sl-bg-main: #000000;
+    --sl-bg-secondary: #050505;
+    --sl-surface-card: #090909;
+    --sl-surface-elevated: #101010;
+    --sl-border: #202020;
+    --sl-text-primary: #f5f5f5;
+    --sl-text-secondary: #858585;
+    --sl-accent-telemetry: #00d9ff;
+    --sl-accent-success: #00e59b;
+    --sl-accent-critical: #ff4057;
+    --sl-accent-warning: #ffb020;
+    --sl-accent-ai: #a78bfa;
+    --sl-accent-cloud: #4285ff;
+    --sl-accent-adaption: #e879f9;
+  }
+
   body {
-    background-color: #060b14;
-    color: #e2e8f0;
-    font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background-color: #000000;
+    color: #f5f5f5;
+    font-family: "Inter", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-variant-numeric: tabular-nums;
   }
 
   ::-webkit-scrollbar {
@@ -12,13 +38,108 @@
     height: 6px;
   }
   ::-webkit-scrollbar-track {
-    background: #0b1220;
+    background: #050505;
   }
   ::-webkit-scrollbar-thumb {
-    background: #1e293b;
+    background: #222222;
     border-radius: 3px;
   }
   ::-webkit-scrollbar-thumb:hover {
-    background: #334155;
+    background: #333333;
+  }
+}
+
+/* Enterprise surface primitives */
+.sl-card {
+  background-color: #090909;
+  border: 1px solid #202020;
+  border-radius: 0.75rem;
+}
+
+.sl-card-elevated {
+  background-color: #101010;
+  border: 1px solid #262626;
+  border-radius: 0.625rem;
+}
+
+.sl-surface-well {
+  background-color: #050505;
+  border: 1px solid #1b1b1b;
+  border-radius: 0.5rem;
+}
+
+/* React Flow enterprise black overrides */
+.react-flow__pane {
+  background: transparent;
+}
+
+.react-flow__attribution {
+  display: none !important;
+}
+
+.react-flow__controls {
+  background: #090909 !important;
+  border: 1px solid #202020 !important;
+  box-shadow: none !important;
+}
+
+.react-flow__controls-button {
+  background: #090909 !important;
+  border-bottom: 1px solid #202020 !important;
+  fill: #858585 !important;
+}
+
+.react-flow__controls-button:hover {
+  background: #141414 !important;
+  fill: #f5f5f5 !important;
+}
+
+@keyframes sl-dash-flow {
+  from {
+    stroke-dashoffset: 24;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes sl-dash-reverse {
+  from {
+    stroke-dashoffset: 0;
+  }
+  to {
+    stroke-dashoffset: 24;
+  }
+}
+
+@keyframes sl-pulse-ring {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(255, 64, 87, 0.35), 0 0 18px rgba(255, 64, 87, 0.14);
+  }
+  50% {
+    box-shadow: 0 0 0 5px rgba(255, 64, 87, 0), 0 0 24px rgba(255, 64, 87, 0.25);
+  }
+}
+
+.sl-edge-flow {
+  stroke-dasharray: 6 6;
+  animation: sl-dash-flow 1.2s linear infinite;
+}
+
+.sl-edge-reverse {
+  stroke-dasharray: 5 4;
+  animation: sl-dash-reverse 0.75s linear infinite;
+}
+
+.sl-root-pulse {
+  animation: sl-pulse-ring 2s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sl-edge-flow,
+  .sl-edge-reverse,
+  .sl-root-pulse {
+    animation: none !important;
   }
 }
