@@ -25,6 +25,7 @@ from backend.intelligence.adaption.client import AdaptionClientWrapper
 from backend.intelligence.adaption.evaluation import evaluate_adaption_contribution
 from backend.intelligence.adaption.feedback_exporter import export_sanitized_feedback
 from backend.intelligence.adaption.knowledge_store import AdaptionKnowledgeStore
+from backend.intelligence.cloud_client import CloudMLClient
 from backend.intelligence.providers.adaption_interface import AdaptionProvider
 from backend.intelligence.providers.gemini import GeminiProvider
 from backend.intelligence.registry import ModelRegistry
@@ -87,12 +88,19 @@ class SentinelController:
         self.adapter = adapter or InfraAdapter()
         self.fault_injector = fault_injector or FaultInjector()
         self.normalizer = TelemetryNormalizer()
+        self.cloud_ml = CloudMLClient()
         self.registry = ModelRegistry()
         self.registry.register_specialist(
-            IsolationForestSpecialist(model_path=DEFAULT_IF_MODEL_PATH)
+            IsolationForestSpecialist(
+                model_path=DEFAULT_IF_MODEL_PATH,
+                cloud_client=self.cloud_ml,
+            )
         )
         self.registry.register_specialist(
-            RandomForestRCASpecialist(model_path=DEFAULT_RF_MODEL_PATH)
+            RandomForestRCASpecialist(
+                model_path=DEFAULT_RF_MODEL_PATH,
+                cloud_client=self.cloud_ml,
+            )
         )
         self.adaption_client = AdaptionClientWrapper()
         self.adaption_store = AdaptionKnowledgeStore()
@@ -158,6 +166,8 @@ class SentinelController:
                 {"reconciled_incidents": reconciled, "rebuilt_l1_entries": rebuilt},
             )
         if self.enable_background:
+            if self.cloud_ml.cloud_url:
+                self.cloud_ml.probe_health()
             self._running = True
             self.load_generator.start()
             self._poll_task = asyncio.create_task(
@@ -176,6 +186,7 @@ class SentinelController:
             self._poll_task = None
         for task in list(self._active_tasks):
             task.cancel()
+        self.cloud_ml.close()
         self.db.close()
 
     async def poll_once(self, *, wait_for_workflow: bool = False) -> None:
@@ -192,7 +203,9 @@ class SentinelController:
             for raw in raw_list
         ]
 
-        incident = self.detector.detect(samples, active_root_services=active_roots)
+        incident = await asyncio.to_thread(
+            self.detector.detect, samples, active_root_services=active_roots
+        )
         for s in samples:
             if s.service not in self.detector.last_anomalous_services and s.health == "up":
                 self._last_healthy_at[s.service] = s.timestamp
@@ -385,6 +398,7 @@ def create_app(
         snap = controller.registry.snapshot()
         snap["adaption"] = controller.adaption_provider.snapshot()
         snap["gemini_quota"] = controller.router.gemini.refresh_status()
+        snap["cloud_ml"] = controller.cloud_ml.snapshot()
         return snap
 
     @application.get("/api/adaption/status")

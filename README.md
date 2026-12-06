@@ -96,12 +96,14 @@ python -m benchmarks.runner
 
 ## Standalone Cloud ML Inference Service (Render Free Tier)
 
-SentinelLoop also includes a memory-efficient standalone FastAPI ML inference service (`backend/cloud_ml_app.py`) serving the two promoted scikit-learn models (`data/models/isolation_forest.pkl` and `data/models/random_forest_rca.pkl`) with `CLOUD_API_TOKEN` authentication and `--workers 1` for Render Free Web Services (512 MB RAM, 0.1 CPU). The local Docker controller continues using in-process local inference as a fallback.
+SentinelLoop deploys a memory-efficient standalone FastAPI ML inference service (`backend/cloud_ml_app.py`) serving the two promoted scikit-learn models (`data/models/isolation_forest.pkl` and `data/models/random_forest_rca.pkl`) with `CLOUD_API_TOKEN` authentication and `--workers 1` for Render Free Web Services (512 MB RAM, 0.1 CPU; measured ~198 MB RSS locally, live at `https://trivora-c41x.onrender.com`). The Docker controller (`backend/intelligence/cloud_client.py`) connects to it using `CLOUD_API_URL` and `CLOUD_API_TOKEN` and automatically falls back to local in-process inference during cloud unavailability or cold starts.
 
+- **Branch:** `deploy/render-cloud-ml` (or `main` on `varunns2007/Trivora`)
 - **Requirements:** `requirements-cloud.txt`
 - **Build Command:** `pip install -r requirements-cloud.txt`
-- **Start Command:** `uvicorn backend.cloud_ml_app:app --host 0.0.0.0 --port ${PORT:-10000} --workers 1`
+- **Start Command:** `uvicorn backend.cloud_ml_app:app --host 0.0.0.0 --port $PORT --workers 1`
 - **Health Check Path:** `/health`
+- **Controller Env Vars:** `CLOUD_API_URL`, `CLOUD_API_TOKEN`, `CLOUD_TIMEOUT_SECONDS=5.0`
 - **Protected Endpoints (`Authorization: Bearer <CLOUD_API_TOKEN>` or `x-cloud-token`):** `GET /models`, `POST /v1/infer/anomaly`, `POST /v1/infer/classify`, `POST /v1/infer/diagnose`
 
 ---

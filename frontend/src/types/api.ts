@@ -200,11 +200,28 @@ export interface GeminiQuotaStatus {
   model: string;
 }
 
+export interface CloudMLStatus {
+  configured: boolean;
+  status: "connected" | "fallback" | "missing_token" | "local_only" | string;
+  connected: boolean;
+  endpoint: string | null;
+  inference_source: string;
+  request_count: number;
+  success_count: number;
+  fallback_count: number;
+  avg_latency_ms: number | null;
+  last_latency_ms: number | null;
+  last_error: string | null;
+  last_checked_at: string | null;
+  models_ready: Record<string, boolean>;
+}
+
 export interface ModelsResponse {
   models: ModelInfo[];
   recent_decisions: Array<RoutingDecisionMetadata & { incident_id: string }>;
   adaption?: AdaptionSnapshot;
   gemini_quota?: GeminiQuotaStatus;
+  cloud_ml?: CloudMLStatus;
 }
 
 export interface MemoryEntry {

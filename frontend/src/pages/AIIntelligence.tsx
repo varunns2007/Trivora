@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { Brain, Cpu, Database, Play, RefreshCw, ShieldCheck, Sparkles, UploadCloud } from "lucide-react";
+import { Brain, Cloud, Cpu, Database, Play, RefreshCw, ShieldCheck, Sparkles, UploadCloud } from "lucide-react";
 import { api } from "../services/api";
 import type { IncidentDetailResponse, ModelInfo, ModelsResponse } from "../types/api";
 import { SourceBadge } from "../components/StatusBadge";
@@ -61,7 +61,70 @@ export function AIIntelligence({ models, selectedDetail, onRefresh }: Props) {
         )}
       </div>
 
-      {/* Section 1: Exactly Two Trained ML Models */}
+      {/* Section 1: Cloud ML Inference Service (Render Free Tier + Local Fallback) */}
+      {(() => {
+        const cloud = models?.cloud_ml;
+        const cConnected = Boolean(cloud?.connected);
+        const cConfigured = Boolean(cloud?.configured);
+        const cStatus = cloud?.status || "local_only";
+        const cBadge = cConnected
+          ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+          : cConfigured
+          ? "bg-amber-500/15 text-amber-300 border-amber-500/30"
+          : "bg-slate-800 text-slate-300 border-slate-700";
+        const cLabel = cConnected
+          ? "Cloud Connected"
+          : cConfigured
+          ? "Fallback Active"
+          : cStatus === "missing_token"
+          ? "Token Missing (Local Only)"
+          : "Local Only";
+
+        return (
+          <div className="rounded-xl bg-[#0b1220] border border-slate-800 p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Cloud className="w-4 h-4 text-cyan-400" />
+                <div>
+                  <span className="text-[10px] uppercase tracking-wider px-2 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
+                    Cloud ML Inference (Render)
+                  </span>
+                  <h3 className="text-sm font-semibold text-slate-100 mt-1">
+                    Remote Isolation Forest + Random Forest RCA (with Local Fallback)
+                  </h3>
+                </div>
+              </div>
+              <span className={`text-xs font-medium px-2.5 py-1 rounded-md border ${cBadge}`}>
+                {cLabel}
+              </span>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 text-xs">
+              <MiniStat label="Connectivity" value={cConnected ? "Connected" : "Offline / Local"} />
+              <MiniStat label="Inference Source" value={cloud?.inference_source || "local_only"} />
+              <MiniStat label="Cloud Requests" value={String(cloud?.request_count ?? 0)} />
+              <MiniStat
+                label="Cloud Latency"
+                value={
+                  cloud?.avg_latency_ms !== null && cloud?.avg_latency_ms !== undefined
+                    ? `${cloud.avg_latency_ms.toFixed(1)} ms`
+                    : cloud?.last_latency_ms !== null && cloud?.last_latency_ms !== undefined
+                    ? `${cloud.last_latency_ms.toFixed(1)} ms`
+                    : "—"
+                }
+              />
+              <MiniStat label="Fallback Count" value={String(cloud?.fallback_count ?? 0)} />
+              <MiniStat label="Endpoint" value={cloud?.endpoint ? cloud.endpoint.replace(/^https?:\/\//, "") : "Unconfigured"} />
+            </div>
+            {cloud?.last_error && (
+              <div className="rounded-lg bg-amber-500/10 border border-amber-500/30 px-3 py-2 text-xs text-amber-200 font-mono break-words">
+                Last Cloud Notice: {cloud.last_error}
+              </div>
+            )}
+          </div>
+        );
+      })()}
+
+      {/* Section 2: Exactly Two Trained ML Models */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         {isoModel && (
           <IsolationForestCard model={isoModel} selected={activeModelId === isoModel.model_id} />

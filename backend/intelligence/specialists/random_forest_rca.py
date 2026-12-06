@@ -76,8 +76,10 @@ class RandomForestRCASpecialist(BaseSpecialist):
         model_path: Optional[str] = None,
         metadata_path: Optional[str] = None,
         abstention_threshold: float = 0.85,
+        cloud_client: Optional[Any] = None,
     ) -> None:
         self.model_path = Path(model_path) if model_path else None
+        self.cloud_client = cloud_client
         self.metadata_path = Path(metadata_path) if metadata_path else (
             self.model_path.with_name("random_forest_metadata.json")
             if self.model_path
@@ -202,6 +204,31 @@ class RandomForestRCASpecialist(BaseSpecialist):
             }
 
         vec = features_dict_to_vector(feat_dict).reshape(1, -1)
+        cloud_res = (
+            self.cloud_client.infer_classify(feat_dict, incident=incident)
+            if self.cloud_client is not None
+            else None
+        )
+        if cloud_res is not None and cloud_res.get("ready"):
+            self.info.metadata["last_prediction"] = cloud_res.get("predicted_class")
+            self.info.metadata["last_confidence"] = cloud_res.get("confidence")
+            self.info.metadata["last_abstained"] = bool(cloud_res.get("abstained", True))
+            self.info.metadata["inference_source"] = "cloud_render"
+            return {
+                "ready": True,
+                "accepted": bool(cloud_res.get("accepted")),
+                "abstained": bool(cloud_res.get("abstained", True)),
+                "predicted_class": cloud_res.get("predicted_class"),
+                "confidence": cloud_res.get("confidence"),
+                "runbook": cloud_res.get("runbook"),
+                "reason": cloud_res.get("reason"),
+            }
+
+        self.info.metadata["inference_source"] = (
+            "local_fallback"
+            if self.cloud_client is not None and getattr(self.cloud_client, "configured", False)
+            else "local"
+        )
         probs = self._pipeline.predict_proba(vec)[0]
         classes = [str(c) for c in self._pipeline.classes_]
         best_idx = int(np.argmax(probs))

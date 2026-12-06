@@ -127,3 +127,70 @@ def test_cloud_ml_anomaly_classify_and_diagnose(monkeypatch) -> None:
         assert "anomaly" in d_json and "classification" in d_json
         assert d_json["anomaly"]["score"] is not None
         assert d_json["classification"]["ready"] is True
+
+
+def test_cloud_ml_client_remote_and_local_fallback(monkeypatch) -> None:
+    import httpx
+    from backend.intelligence.cloud_client import CloudMLClient
+    from backend.intelligence.specialists.isolation_forest import (
+        DEFAULT_IF_MODEL_PATH,
+        IsolationForestSpecialist,
+    )
+    from backend.intelligence.specialists.random_forest_rca import (
+        DEFAULT_RF_MODEL_PATH,
+        RandomForestRCASpecialist,
+    )
+
+    monkeypatch.setenv("CLOUD_API_TOKEN", "test-render-secret-token")
+    call_counter = {"n": 0, "fail": False}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        call_counter["n"] += 1
+        if call_counter["fail"]:
+            return httpx.Response(503, json={"detail": "cold start"}, request=request)
+        with TestClient(app) as tc:
+            if request.url.path == "/health":
+                r = tc.get("/health")
+                return httpx.Response(r.status_code, json=r.json(), request=request)
+            r = tc.post(
+                request.url.path,
+                content=request.content,
+                headers={"Authorization": request.headers.get("Authorization", "")},
+            )
+            return httpx.Response(r.status_code, json=r.json(), request=request)
+
+    client = CloudMLClient(
+        cloud_url="https://mock-render.local",
+        cloud_token="test-render-secret-token",
+        cooldown_seconds=10.0,
+        transport=httpx.MockTransport(_handler),
+    )
+    health = client.probe_health()
+    assert health["connected"] is True
+
+    iso = IsolationForestSpecialist(model_path=DEFAULT_IF_MODEL_PATH, cloud_client=client)
+    rf = RandomForestRCASpecialist(model_path=DEFAULT_RF_MODEL_PATH, cloud_client=client)
+
+    raw_samples = _make_telemetry_window(cpu_pct=94.0)
+    from backend.schemas import Telemetry as TelModel
+    telemetry_objs = [TelModel.model_validate(s) for s in raw_samples]
+
+    res1 = iso.analyze(telemetry_objs[-1], history=telemetry_objs)
+    assert res1["ready"] is True
+    assert client.snapshot()["inference_source"] == "cloud_render"
+    assert client.snapshot()["request_count"] == 1
+    assert client.snapshot()["fallback_count"] == 0
+
+    # Now simulate Render unavailability / cold start -> automatic local fallback
+    call_counter["fail"] = True
+    res2 = iso.analyze(telemetry_objs[-1], history=telemetry_objs)
+    assert res2["ready"] is True
+    assert res2["score"] is not None
+    snap = client.snapshot()
+    assert snap["inference_source"] == "local_fallback"
+    assert snap["fallback_count"] >= 1
+
+    rf_res = rf.analyze(None, history=telemetry_objs)  # type: ignore[arg-type]
+    assert rf_res["ready"] is True
+    assert client.snapshot()["fallback_count"] >= 2
+    client.close()

@@ -51,9 +51,11 @@ class IsolationForestSpecialist(BaseSpecialist):
         contamination: float = 0.05,
         model_path: Optional[str] = None,
         metadata_path: Optional[str] = None,
+        cloud_client: Optional[Any] = None,
     ) -> None:
         self.min_training_samples = min_training_samples
         self.contamination = contamination
+        self.cloud_client = cloud_client
         self.model_path = Path(model_path) if model_path else None
         self.metadata_path = Path(metadata_path) if metadata_path else (
             self.model_path.with_name("isolation_forest_metadata.json")
@@ -254,7 +256,22 @@ class IsolationForestSpecialist(BaseSpecialist):
                     "reason": "Insufficient 30s window samples for IsolationForest",
                 }
             vec = features_dict_to_vector(feat_dict)
-            anomalous, score = self.score_feature_vector(vec)
+            cloud_res = (
+                self.cloud_client.infer_anomaly(feat_dict)
+                if self.cloud_client is not None
+                else None
+            )
+            if cloud_res is not None and cloud_res.get("score") is not None:
+                anomalous = bool(cloud_res.get("anomalous"))
+                score = float(cloud_res["score"])
+                self.info.metadata["inference_source"] = "cloud_render"
+            else:
+                anomalous, score = self.score_feature_vector(vec)
+                self.info.metadata["inference_source"] = (
+                    "local_fallback"
+                    if self.cloud_client is not None and getattr(self.cloud_client, "configured", False)
+                    else "local"
+                )
             self.info.metadata["last_score"] = score
             return {
                 "ready": True,
