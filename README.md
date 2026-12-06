@@ -110,13 +110,14 @@ SentinelLoop deploys a memory-efficient standalone FastAPI ML inference service 
 
 ## Verified Final Submission Metrics (Live + Offline)
 
-- **Render Cloud ML (`https://trivora-c41x.onrender.com`):** `/health` `200 OK` (`isolation_forest: true`, `random_forest_rca: true`, 25 features); verified authenticated inference requests from the Docker controller (`cloud_render`, `32/32` requests post-restart with `0` fallbacks, avg `563.82 ms`, following `365/365` continuous telemetry probes prior to reset).
+- **Render Cloud ML (`https://trivora-c41x.onrender.com`):** `/health` `200 OK` (`isolation_forest: true`, `random_forest_rca: true`, 25 features); verified authenticated inference requests from the Docker controller (`cloud_render`, `859/859` continuous telemetry requests succeeded with `0` fallbacks, avg `362.31 ms`).
 - **Live Gemini + Adaption Knowledge Diagnosis:** After updating `GEMINI_API_KEY` and safely resetting the persisted circuit breaker, unseen incident `97174e2b` triggered live `adaption_cloud` advisory retrieval (`57` validated records, `retrieval_count` `0 → 2`), invoked `gemini-3.5-flash-lite` (`tokens_used=1675`, Stage-E latency `2568.08 ms`, model call latency `1385.4 ms`), validated evidence (`e1`, `e2`, `e4`), passed `SafetyPolicy` (`restart:orders:`), and verified `6/6` `/work` probes (`p95=50.76 ms`, `RESOLVED`).
+- **External Container Outage Recovery (Live Docker):** After external `docker stop sentinelloop-inventory` (with prior `trust_score=0.5` preserved), incident `51d1f00f` routed deterministically via `local_specialist_provider` (`0.24 ms`, `0` LLM calls), restarted `sentinelloop-inventory`, passed `6/6` `/work` probes (`p95=48.26 ms`, `RESOLVED` in `35.65s`), and updated L3 operational memory (`S=2, F=1, trust_score=0.6`).
 - **Hierarchical Memory & Rollback Governance (Live Docker):**
   - Cold recovery (`bbb9d56b`, `RESOLVED` in `27.77s`) promoted to L1/L3; repeated identical fault (`653de1c9`) resolved via **L1 cache** (`llm_call_avoided=true`, `RESOLVED` in `25.64s`).
   - Faulty `orders:v2` rollout (`7c116902`) paused at `AWAITING_APPROVAL` and rolled back to `v1` upon approval (`p95=51.5 ms`, `RESOLVED`).
 - **ML Evaluations (`reports/live_ml_evaluation.json`):** Isolation Forest (`RCAEval test F1=0.9482`, `Docker test F1=0.9091`); Random Forest (`RCAEval test macro_F1=0.9829` @ `0.8053` coverage, `Docker test accuracy=1.0` @ `0.5833` coverage).
-- **Automated Test Suite:** `38 passed` via `pytest -v`.
+- **Automated Test Suite:** `40 passed` via `pytest -v`.
 
 ---
 
