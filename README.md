@@ -94,6 +94,18 @@ python -m benchmarks.runner
 
 ---
 
+## Standalone Cloud ML Inference Service (Render Free Tier)
+
+SentinelLoop also includes a memory-efficient standalone FastAPI ML inference service (`backend/cloud_ml_app.py`) serving the two promoted scikit-learn models (`data/models/isolation_forest.pkl` and `data/models/random_forest_rca.pkl`) with `CLOUD_API_TOKEN` authentication and `--workers 1` for Render Free Web Services (512 MB RAM, 0.1 CPU). The local Docker controller continues using in-process local inference as a fallback.
+
+- **Requirements:** `requirements-cloud.txt`
+- **Build Command:** `pip install -r requirements-cloud.txt`
+- **Start Command:** `uvicorn backend.cloud_ml_app:app --host 0.0.0.0 --port ${PORT:-10000} --workers 1`
+- **Health Check Path:** `/health`
+- **Protected Endpoints (`Authorization: Bearer <CLOUD_API_TOKEN>` or `x-cloud-token`):** `GET /models`, `POST /v1/infer/anomaly`, `POST /v1/infer/classify`, `POST /v1/infer/diagnose`
+
+---
+
 ## Frozen & Additive HTTP Endpoints
 
 | Method & Path | Purpose | Auth |

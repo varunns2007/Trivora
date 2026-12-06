@@ -18,6 +18,7 @@ data/*
 !data/models/
 data/models/*
 !data/models/*.json
+!data/models/*.pkl
 *.db
 *.db-shm
 *.db-wal
